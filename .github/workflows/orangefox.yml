@@ -65,17 +65,14 @@ jobs:
 
           rm -rf bootable/recovery vendor/recovery
 
-          # Клонируем проверенное зеркало OrangeFox bootable_recovery с GitHub
           REC_1=$(printf "https://%s/%s/%s.git" "github.com" "Ctapchuk" "android_bootable_recovery-OFRP")
           git clone --depth=1 "$REC_1" -b fox_11.0 bootable/recovery 2>/dev/null || \
           git clone --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
           git clone --depth=1 "$REC_1" bootable/recovery
 
-          # Клонируем проверенное зеркало OrangeFox vendor_recovery с GitHub
           VEN_1=$(printf "https://%s/%s/%s.git" "github.com" "dhohasaizo" "ORANGEFOX-VENDOR")
           git clone --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || true
 
-          # Если vendor/recovery не скачался, ищем через авторизованный GitHub API
           if [ ! -d "vendor/recovery/.git" ]; then
             VEN_SEARCH=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
               "https://github.com" \
@@ -86,9 +83,7 @@ jobs:
             fi
           fi
 
-          ls -la bootable/recovery vendor/recovery
-
-      - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
+      - name: 7. Copy Device Tree & Patch Makefiles for OrangeFox / TWRP-11
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -96,11 +91,28 @@ jobs:
           mkdir -p "$TARGET_DIR"
           cp -r ~/device_tree/$VENDOR/$DEVICE/* "$TARGET_DIR/"
 
-          BOARD_CFG="$TARGET_DIR/BoardConfig.mk"
+          # Находим правильный common.mk в vendor/ (twrp или recovery) и заменяем vendor/omni/config/common.mk
+          cd ~/fox
+          COMMON_MK=$(find vendor -maxdepth 3 -name "common.mk" | head -n 1)
+          echo "Found common.mk at: $COMMON_MK"
 
           python3 -c '
-          import os, re
-          cfg_path = os.path.expanduser("'"$BOARD_CFG"'")
+          import glob, os, re
+
+          target_dir = os.path.expanduser("'"$TARGET_DIR"'")
+          common_mk = "'"$COMMON_MK"'"
+
+          for mk in glob.glob(os.path.join(target_dir, "*.mk")):
+              with open(mk, "r") as f:
+                  content = f.read()
+              if common_mk:
+                  content = content.replace("vendor/omni/config/common.mk", common_mk)
+              else:
+                  content = re.sub(r".*vendor/omni/config/common\.mk.*\n?", "", content)
+              with open(mk, "w") as f:
+                  f.write(content)
+
+          cfg_path = os.path.join(target_dir, "BoardConfig.mk")
           with open(cfg_path, "r") as f:
               lines = f.readlines()
           new_lines = []
@@ -113,7 +125,7 @@ jobs:
               f.writelines(new_lines)
           '
 
-          cat << 'EOF' >> "$BOARD_CFG"
+          cat << 'EOF' >> "$TARGET_DIR/BoardConfig.mk"
 
           # Partition & Size Optimization (Critical for Unisoc 32-40MB limit)
           BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3221225472
