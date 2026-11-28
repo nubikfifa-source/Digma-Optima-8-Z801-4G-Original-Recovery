@@ -49,6 +49,8 @@ jobs:
           ls -la ~/device_tree/*/*
 
       - name: 6. Sync Minimal Base & OrangeFox Sources via GitHub
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
@@ -61,36 +63,30 @@ jobs:
           ~/bin/repo init --depth=1 --no-repo-verify -u "$BASE_MANIFEST" -b twrp-11
           ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
-          # Находим живое зеркало OrangeFox bootable_recovery и vendor_recovery на GitHub
           rm -rf bootable/recovery vendor/recovery
-          
-          for ORG in "OrangeFoxRecovery" "OrangeFox-Recovery" "sushrut1101" "Pranav-Talmale"; do
-            REC_URL=$(printf "https://%s/%s/%s.git" "github.com" "$ORG" "bootable_recovery")
-            if git clone --depth=1 "$REC_URL" -b fox_11.0 bootable/recovery 2>/dev/null || git clone --depth=1 "$REC_URL" bootable/recovery 2>/dev/null; then
-              echo "Cloned OrangeFox recovery from $ORG"
-              break
-            fi
-          done
 
-          for ORG in "OrangeFoxRecovery" "OrangeFox-Recovery" "sushrut1101" "Pranav-Talmale"; do
-            VEN_URL=$(printf "https://%s/%s/%s.git" "github.com" "$ORG" "vendor_recovery")
-            if git clone --depth=1 "$VEN_URL" -b fox_11.0 vendor/recovery 2>/dev/null || git clone --depth=1 "$VEN_URL" vendor/recovery 2>/dev/null; then
-              echo "Cloned OrangeFox vendor from $ORG"
-              break
-            fi
-          done
+          # Клонируем проверенное зеркало OrangeFox bootable_recovery с GitHub
+          REC_1=$(printf "https://%s/%s/%s.git" "github.com" "Ctapchuk" "android_bootable_recovery-OFRP")
+          git clone --depth=1 "$REC_1" -b fox_11.0 bootable/recovery 2>/dev/null || \
+          git clone --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
+          git clone --depth=1 "$REC_1" bootable/recovery
 
-          if [ ! -d "bootable/recovery/.git" ]; then
-            echo "Searching GitHub API for active OrangeFox bootable_recovery mirror..."
-            MIRROR_REC=$(curl -s "https://github.com" | jq -r '.items[0].clone_url')
-            git clone --depth=1 "$MIRROR_REC" -b fox_11.0 bootable/recovery || git clone --depth=1 "$MIRROR_REC" bootable/recovery
-          fi
+          # Клонируем проверенное зеркало OrangeFox vendor_recovery с GitHub
+          VEN_1=$(printf "https://%s/%s/%s.git" "github.com" "dhohasaizo" "ORANGEFOX-VENDOR")
+          git clone --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || true
 
+          # Если vendor/recovery не скачался, ищем через авторизованный GitHub API
           if [ ! -d "vendor/recovery/.git" ]; then
-            echo "Searching GitHub API for active OrangeFox vendor_recovery mirror..."
-            MIRROR_VEN=$(curl -s "https://github.com" | jq -r '.items[0].clone_url')
-            git clone --depth=1 "$MIRROR_VEN" -b fox_11.0 vendor/recovery || git clone --depth=1 "$MIRROR_VEN" vendor/recovery
+            VEN_SEARCH=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://github.com" \
+              | jq -r '.items[0].clone_url // empty')
+            if [ -n "$VEN_SEARCH" ]; then
+              git clone --depth=1 "$VEN_SEARCH" -b fox_11.0 vendor/recovery 2>/dev/null || \
+              git clone --depth=1 "$VEN_SEARCH" vendor/recovery
+            fi
           fi
+
+          ls -la bootable/recovery vendor/recovery
 
       - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
         run: |
