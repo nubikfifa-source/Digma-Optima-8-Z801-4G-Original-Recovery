@@ -22,14 +22,31 @@ jobs:
           make -j$(sysctl -n hw.ncpu)
           make install
 
-      - name: 2. Download and Compile Standalone spd_dump (x86_64)
+      - name: 2. Download, Patch & Compile Standalone spd_dump (x86_64)
         run: |
           cd work
           ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
           curl -sL "$ZIP_URL" -o spd_dump.zip
           unzip -q spd_dump.zip
           cd spreadtrum_flash-main
-          
+
+          # Патчим исходники для обхода перехвата драйвером AppleUSBCDC на macOS
+          python3 -c '
+          import glob, re
+          for fname in glob.glob("*.c") + glob.glob("*.h"):
+              with open(fname, "r", encoding="utf-8", errors="ignore") as f:
+                  code = f.read()
+              code = code.replace("#ifndef __APPLE__", "#if 1")
+              code = code.replace("#if !defined(__APPLE__)", "#if 1")
+              code = re.sub(
+                  r"(libusb_claim_interface\s*\(\s*([^,]+)\s*,)",
+                  r"libusb_set_auto_detach_kernel_driver(\2, 1); \1",
+                  code
+              )
+              with open(fname, "w", encoding="utf-8") as f:
+                  f.write(code)
+          '
+
           INC_DIR="$(pwd)/../libusb_intel/include/libusb-1.0"
           LIB_FILE="$(pwd)/../libusb_intel/lib/libusb-1.0.a"
           
@@ -43,4 +60,3 @@ jobs:
         with:
           name: spd_dump_macOS_Intel_x86_64
           path: work/spreadtrum_flash-main/spd_dump
-
