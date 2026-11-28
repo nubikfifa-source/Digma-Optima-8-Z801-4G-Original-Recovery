@@ -64,7 +64,7 @@ jobs:
           
           ~/bin/repo sync -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
-      - name: 7. Copy Device Tree, Fix Header Version Conflict & Apply LZMA
+      - name: 7. Copy Device Tree, Fix Header Version Conflict & Apply Unisoc Tweaks
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -96,9 +96,18 @@ jobs:
           BOARD_VENDORIMAGE_PARTITION_SIZE := 1073741824
           BOARD_PRODUCTIMAGE_PARTITION_SIZE := 1073741824
           BOARD_RAMDISK_USE_LZMA := true
+          TW_THEME := portrait_hdpi
           TW_EXTRA_LANGUAGES := false
           TW_EXCLUDE_DEFAULT_USB_INIT := true
           TW_NO_SCREEN_BLANK := true
+
+          # Unisoc SC9863A display, backlight & storage fixes
+          TW_BRIGHTNESS_PATH := "/sys/class/backlight/sprd_backlight/brightness"
+          TW_MAX_BRIGHTNESS := 255
+          TW_DEFAULT_BRIGHTNESS := 150
+          TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
+          TW_INCLUDE_NTFS_3G := true
+          TW_USE_TOOLBOX := true
           EOF
 
           echo "=== Final BoardConfig.mk ==="
