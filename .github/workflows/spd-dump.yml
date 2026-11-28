@@ -1,0 +1,203 @@
+name: Build Portable spd_dump (Multi-OS Selector)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_os:
+        description: 'Выберите целевую систему (или all для всех 4)'
+        required: true
+        default: 'macos-intel'
+        type: choice
+        options:
+          - macos-intel
+          - macos-arm64
+          - linux-x64
+          - windows-x64
+          - all
+
+jobs:
+  # 1. macOS Intel (x86_64)
+  build_macos_intel:
+    if: ${{ github.event.inputs.target_os == 'macos-intel' || github.event.inputs.target_os == 'all' }}
+    name: Compile spd_dump for Intel macOS (x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: 1. Build Static Intel libusb
+        run: |
+          mkdir -p work && cd work
+          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
+          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
+          tar -xjf libusb.tar.bz2
+          cd libusb-1.0.27
+          CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2" \
+          LDFLAGS="-arch x86_64 -mmacosx-version-min=10.15" \
+          ./configure --host=x86_64-apple-darwin --prefix="$(pwd)/../libusb_intel" --enable-static --disable-shared
+          make -j$(sysctl -n hw.ncpu)
+          make install
+
+      - name: 2. Patch & Compile spd_dump (macOS x86_64)
+        run: |
+          cd work
+          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
+          curl -sL "$ZIP_URL" -o spd_dump.zip
+          unzip -q spd_dump.zip
+          cd spreadtrum_flash-main
+
+          python3 -c '
+          import glob, re
+          for fname in glob.glob("*.c") + glob.glob("*.h"):
+              with open(fname, "r", encoding="utf-8", errors="ignore") as f:
+                  code = f.read()
+              code = code.replace("#ifndef __APPLE__", "#if 1")
+              code = code.replace("#if !defined(__APPLE__)", "#if 1")
+              code = re.sub(
+                  r"(libusb_claim_interface\s*\(\s*([^,]+)\s*,)",
+                  r"libusb_set_auto_detach_kernel_driver(\2, 1); \1",
+                  code
+              )
+              with open(fname, "w", encoding="utf-8") as f:
+                  f.write(code)
+          '
+
+          INC_DIR="$(pwd)/../libusb_intel/include/libusb-1.0"
+          LIB_FILE="$(pwd)/../libusb_intel/lib/libusb-1.0.a"
+          clang -arch x86_64 -mmacosx-version-min=10.15 -O2 -I"$INC_DIR" *.c "$LIB_FILE" \
+            -framework IOKit -framework CoreFoundation -framework Security -o spd_dump-macos-intel
+          file spd_dump-macos-intel
+
+      - name: 3. Upload Intel macOS Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: spd_dump_macOS_Intel_x86_64
+          path: work/spreadtrum_flash-main/spd_dump-macos-intel
+
+  # 2. macOS Apple Silicon (arm64 M1/M2/M3/M4)
+  build_macos_arm64:
+    if: ${{ github.event.inputs.target_os == 'macos-arm64' || github.event.inputs.target_os == 'all' }}
+    name: Compile spd_dump for Apple Silicon macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: 1. Build Static ARM64 libusb
+        run: |
+          mkdir -p work && cd work
+          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
+          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
+          tar -xjf libusb.tar.bz2
+          cd libusb-1.0.27
+          CFLAGS="-arch arm64 -mmacosx-version-min=11.0 -O2" \
+          LDFLAGS="-arch arm64 -mmacosx-version-min=11.0" \
+          ./configure --host=aarch64-apple-darwin --prefix="$(pwd)/../libusb_arm64" --enable-static --disable-shared
+          make -j$(sysctl -n hw.ncpu)
+          make install
+
+      - name: 2. Patch & Compile spd_dump (macOS arm64)
+        run: |
+          cd work
+          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
+          curl -sL "$ZIP_URL" -o spd_dump.zip
+          unzip -q spd_dump.zip
+          cd spreadtrum_flash-main
+
+          python3 -c '
+          import glob, re
+          for fname in glob.glob("*.c") + glob.glob("*.h"):
+              with open(fname, "r", encoding="utf-8", errors="ignore") as f:
+                  code = f.read()
+              code = code.replace("#ifndef __APPLE__", "#if 1")
+              code = code.replace("#if !defined(__APPLE__)", "#if 1")
+              code = re.sub(
+                  r"(libusb_claim_interface\s*\(\s*([^,]+)\s*,)",
+                  r"libusb_set_auto_detach_kernel_driver(\2, 1); \1",
+                  code
+              )
+              with open(fname, "w", encoding="utf-8") as f:
+                  f.write(code)
+          '
+
+          INC_DIR="$(pwd)/../libusb_arm64/include/libusb-1.0"
+          LIB_FILE="$(pwd)/../libusb_arm64/lib/libusb-1.0.a"
+          clang -arch arm64 -mmacosx-version-min=11.0 -O2 -I"$INC_DIR" *.c "$LIB_FILE" \
+            -framework IOKit -framework CoreFoundation -framework Security -o spd_dump-macos-arm64
+          file spd_dump-macos-arm64
+
+      - name: 3. Upload Apple Silicon Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: spd_dump_macOS_AppleSilicon_arm64
+          path: work/spreadtrum_flash-main/spd_dump-macos-arm64
+
+  # 3. Linux (x86_64)
+  build_linux_x64:
+    if: ${{ github.event.inputs.target_os == 'linux-x64' || github.event.inputs.target_os == 'all' }}
+    name: Compile Portable spd_dump for Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Build Static Linux libusb
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential libudev-dev
+          mkdir -p work && cd work
+          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
+          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
+          tar -xjf libusb.tar.bz2
+          cd libusb-1.0.27
+          CFLAGS="-O2" ./configure --prefix="$(pwd)/../libusb_linux" --enable-static --disable-shared --disable-udev
+          make -j$(nproc)
+          make install
+
+      - name: 2. Compile Portable spd_dump (Linux x86_64)
+        run: |
+          cd work
+          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
+          curl -sL "$ZIP_URL" -o spd_dump.zip
+          unzip -q spd_dump.zip
+          cd spreadtrum_flash-main
+
+          INC_DIR="$(pwd)/../libusb_linux/include/libusb-1.0"
+          LIB_FILE="$(pwd)/../libusb_linux/lib/libusb-1.0.a"
+          gcc -O2 -I"$INC_DIR" *.c "$LIB_FILE" -lpthread -o spd_dump-linux-x86_64
+          strip spd_dump-linux-x86_64
+          file spd_dump-linux-x86_64
+
+      - name: 3. Upload Linux Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: spd_dump_Linux_x86_64
+          path: work/spreadtrum_flash-main/spd_dump-linux-x86_64
+
+  # 4. Windows (x64 .exe)
+  build_windows_x64:
+    if: ${{ github.event.inputs.target_os == 'windows-x64' || github.event.inputs.target_os == 'all' }}
+    name: Compile Standalone spd_dump for Windows (x64 .exe)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Build Static Windows libusb via MinGW
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64
+          mkdir -p work && cd work
+          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
+          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
+          tar -xjf libusb.tar.bz2
+          cd libusb-1.0.27
+          CFLAGS="-O2" ./configure --host=x86_64-w64-mingw32 --prefix="$(pwd)/../libusb_win64" --enable-static --disable-shared
+          make -j$(nproc)
+          make install
+
+      - name: 2. Compile Standalone spd_dump.exe (Windows x64)
+        run: |
+          cd work
+          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
+          curl -sL "$ZIP_URL" -o spd_dump.zip
+          unzip -q spd_dump.zip
+          cd spreadtrum_flash-main
+
+          INC_DIR="$(pwd)/../libusb_win64/include/libusb-1.0"
+          LIB_FILE="$(pwd)/../libusb_win64/lib/libusb-1.0.a"
+          x86_64-w64-mingw32-gcc -O2 -static -I"$INC_DIR" *.c "$LIB_FILE" -lsetupapi -lwinusb -lole32 -o spd_dump-windows-x64.exe
+          x86_64-w64-mingw32-strip spd_dump-windows-x64.exe
+          file spd_dump-windows-x64.exe
+
+      - name: 3. Upload Windows Binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: spd_dump_Windows_x64
+          path: work/spreadtrum_flash-main/spd_dump-windows-x64.exe
