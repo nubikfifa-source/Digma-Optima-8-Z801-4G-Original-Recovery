@@ -48,15 +48,17 @@ jobs:
           python3 -m twrpdtgen recovery.img -o ~/device_tree
           ls -la ~/device_tree/*/*
 
-      - name: 6. Sync OrangeFox Minimal Manifest (fox_11.0)
+      - name: 6. Sync OrangeFox Minimal Manifest
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
           git config --global user.email "animefre4k@://github.com"
           git config --global color.ui false
           
-          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_11.0
-          ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_11.0 -m default.xml || \
+          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_10.0 -m default.xml
+          
+          ~/bin/repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
 
       - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
         run: |
