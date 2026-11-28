@@ -74,7 +74,7 @@ jobs:
           git clone -q --depth=1 "$VEN_2" -b fox_11.0 vendor/recovery 2>/dev/null || \
           git clone -q --depth=1 "$VEN_2" vendor/recovery || true
 
-      - name: 7. Copy Device Tree, Fix Theme & Fix DTB Header Error
+      - name: 7. Copy Device Tree, Fix Theme & Clean DTB/DTBO Args
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -119,15 +119,18 @@ jobs:
               lines = f.readlines()
           new_lines = []
           for line in lines:
-              # Убираем BOARD_BOOTIMG_HEADER_VERSION и пустые DTB флаги, вызывающие ValueError: DTB image must not be empty
+              # Убираем все пустые DTB и DTBO флаги, вызывающие ошибку mkbootimg
               if any(k in line for k in [
                   "BOARD_INCLUDE_DTB_IN_BOOTIMG",
                   "BOARD_PREBUILT_DTBIMAGE_DIR",
                   "BOARD_PREBUILT_DTB",
+                  "BOARD_PREBUILT_DTBOIMAGE",
+                  "BOARD_INCLUDE_RECOVERY_DTBO",
                   "BOARD_BOOTIMG_HEADER_VERSION",
                   "TW_THEME"
               ]):
                   continue
+              line = re.sub(r"--recovery_dtbo\s*\S*", "", line)
               line = re.sub(r"--dtb?\s+\S+", "", line)
               line = re.sub(r"--header_version\s+\S+", "", line)
               new_lines.append(line)
@@ -137,8 +140,9 @@ jobs:
 
           cat << 'EOF' >> "$TARGET_DIR/BoardConfig.mk"
 
-          # Force Header Version 0 (Fixes mkbootimg "DTB image must not be empty")
+          # Force Header Version 0 & Disable Empty DTBO
           BOARD_BOOTIMG_HEADER_VERSION := 0
+          BOARD_INCLUDE_RECOVERY_DTBO := false
 
           # Theme & Screen Resolution
           TW_THEME := portrait_hdpi
