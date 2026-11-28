@@ -74,7 +74,7 @@ jobs:
           git clone -q --depth=1 "$VEN_2" -b fox_11.0 vendor/recovery 2>/dev/null || \
           git clone -q --depth=1 "$VEN_2" vendor/recovery || true
 
-      - name: 7. Copy Device Tree, Fix Theme & Clean DTB/DTBO Args
+      - name: 7. Copy Device Tree, Fix Theme & Patch mkbootimg Args
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -83,6 +83,12 @@ jobs:
           cp -r ~/device_tree/$VENDOR/$DEVICE/* "$TARGET_DIR/"
 
           cd ~/fox
+
+          # Убираем передачу пустого --recovery_dtbo в build/make/core/Makefile
+          if [ -f build/make/core/Makefile ]; then
+            sed -i 's/--recovery_dtbo \$(BOARD_PREBUILT_DTBOIMAGE)//g' build/make/core/Makefile
+            sed -i 's/--recovery_dtbo \$(INSTALLED_RECOVERY_DTBOIMAGE_TARGET)//g' build/make/core/Makefile
+          fi
 
           EXISTING_UI=$(find bootable/recovery vendor -name "ui.xml" 2>/dev/null | head -n 1)
           if [ -n "$EXISTING_UI" ]; then
@@ -111,6 +117,7 @@ jobs:
                   content = content.replace("vendor/omni/config/common.mk", common_mk)
               else:
                   content = re.sub(r".*vendor/omni/config/common\.mk.*\n?", "", content)
+              content = re.sub(r".*dtbo.*\n?", "", content, flags=re.IGNORECASE)
               with open(mk, "w") as f:
                   f.write(content)
 
@@ -119,18 +126,14 @@ jobs:
               lines = f.readlines()
           new_lines = []
           for line in lines:
-              # Убираем все пустые DTB и DTBO флаги, вызывающие ошибку mkbootimg
               if any(k in line for k in [
                   "BOARD_INCLUDE_DTB_IN_BOOTIMG",
                   "BOARD_PREBUILT_DTBIMAGE_DIR",
                   "BOARD_PREBUILT_DTB",
-                  "BOARD_PREBUILT_DTBOIMAGE",
-                  "BOARD_INCLUDE_RECOVERY_DTBO",
                   "BOARD_BOOTIMG_HEADER_VERSION",
                   "TW_THEME"
               ]):
                   continue
-              line = re.sub(r"--recovery_dtbo\s*\S*", "", line)
               line = re.sub(r"--dtb?\s+\S+", "", line)
               line = re.sub(r"--header_version\s+\S+", "", line)
               new_lines.append(line)
