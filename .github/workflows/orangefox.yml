@@ -52,7 +52,7 @@ jobs:
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
-          git config --global user.email "animefre4k@://github.com"
+          git config --global user.email "animefre4k@users.noreply.github.com"
           git config --global color.ui false
           git config --global http.postBuffer 524288000
           export GIT_TERMINAL_PROMPT=0
@@ -63,23 +63,18 @@ jobs:
 
           rm -rf bootable/recovery vendor/recovery
 
-          # Клонируем проверенный репозиторий OrangeFox bootable_recovery
           REC_1=$(printf "https://%s/%s/%s.git" "github.com" "Ctapchuk" "android_bootable_recovery-OFRP")
           git clone --depth=1 "$REC_1" -b fox_11.0 bootable/recovery 2>/dev/null || \
           git clone --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
           git clone --depth=1 "$REC_1" bootable/recovery
 
-          # Клонируем проверенный репозиторий OrangeFox vendor_recovery (с темами ui.xml)
           VEN_1=$(printf "https://%s/%s/%s.git" "github.com" "dhohasaizo" "ORANGEFOX-VENDOR")
           VEN_2=$(printf "https://%s/%s/%s.git" "github.com" "OrangeFox-mirror" "vendor_recovery")
           git clone --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || \
           git clone --depth=1 "$VEN_2" -b fox_11.0 vendor/recovery 2>/dev/null || \
-          git clone --depth=1 "$VEN_2" vendor/recovery
+          git clone --depth=1 "$VEN_2" vendor/recovery || true
 
-          echo "Checking ui.xml locations:"
-          find bootable/recovery vendor/ -name "ui.xml" || true
-
-      - name: 7. Copy Device Tree & Patch Makefiles for OrangeFox
+      - name: 7. Copy Device Tree, Fix Theme ui.xml & Patch Makefiles
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -88,6 +83,22 @@ jobs:
           cp -r ~/device_tree/$VENDOR/$DEVICE/* "$TARGET_DIR/"
 
           cd ~/fox
+
+          # Фикс ошибки "Could not find ui.xml for TW_THEME: portrait_hdpi"
+          EXISTING_UI=$(find bootable/recovery vendor -name "ui.xml" 2>/dev/null | head -n 1)
+          echo "Found existing ui.xml at: $EXISTING_UI"
+          if [ -n "$EXISTING_UI" ]; then
+            UI_DIR=$(dirname "$EXISTING_UI")
+            mkdir -p bootable/recovery/gui/theme/portrait_hdpi
+            cp -rn "$UI_DIR"/* bootable/recovery/gui/theme/portrait_hdpi/ || true
+          else
+            # Если ui.xml отсутствует в форке, подтягиваем тему из официального TeamWin recovery
+            TWRP_REC=$(printf "https://%s/%s/%s.git" "github.com" "TeamWin" "android_bootable_recovery")
+            git clone --depth=1 "$TWRP_REC" -b android-11 /tmp/twrp_ref
+            mkdir -p bootable/recovery/gui/theme
+            cp -rn /tmp/twrp_ref/gui/theme/* bootable/recovery/gui/theme/
+          fi
+
           COMMON_MK=$(find vendor -maxdepth 3 -name "common.mk" | head -n 1)
           echo "Found common.mk at: $COMMON_MK"
 
@@ -122,7 +133,8 @@ jobs:
 
           cat << 'EOF' >> "$TARGET_DIR/BoardConfig.mk"
 
-          # Screen Resolution (Auto-selects OrangeFox theme without TW_THEME error)
+          # Theme & Screen Resolution
+          TW_THEME := portrait_hdpi
           TARGET_SCREEN_WIDTH := 800
           TARGET_SCREEN_HEIGHT := 1280
 
