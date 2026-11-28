@@ -52,7 +52,7 @@ jobs:
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
-          git config --global user.email "animefre4k@users.noreply.github.com"
+          git config --global user.email "animefre4k@://github.com"
           git config --global color.ui false
           git config --global http.postBuffer 524288000
           export GIT_TERMINAL_PROMPT=0
@@ -84,7 +84,6 @@ jobs:
 
           cd ~/fox
 
-          # Фикс ошибки "Could not find ui.xml for TW_THEME: portrait_hdpi"
           EXISTING_UI=$(find bootable/recovery vendor -name "ui.xml" 2>/dev/null | head -n 1)
           echo "Found existing ui.xml at: $EXISTING_UI"
           if [ -n "$EXISTING_UI" ]; then
@@ -92,7 +91,6 @@ jobs:
             mkdir -p bootable/recovery/gui/theme/portrait_hdpi
             cp -rn "$UI_DIR"/* bootable/recovery/gui/theme/portrait_hdpi/ || true
           else
-            # Если ui.xml отсутствует в форке, подтягиваем тему из официального TeamWin recovery
             TWRP_REC=$(printf "https://%s/%s/%s.git" "github.com" "TeamWin" "android_bootable_recovery")
             git clone --depth=1 "$TWRP_REC" -b android-11 /tmp/twrp_ref
             mkdir -p bootable/recovery/gui/theme
@@ -154,10 +152,10 @@ jobs:
           TW_DEFAULT_BRIGHTNESS := 150
           TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
 
-          # OrangeFox Specific Flags (Tablet / No Notch / Lightweight)
-          OF_MAINTAINER := "animefre4k"
-          FOX_VERSION := "R11.1_1"
-          FOX_BUILD_TYPE := "Unofficial"
+          # OrangeFox Specific Flags (Without extra quotes!)
+          OF_MAINTAINER := animefre4k
+          FOX_VERSION := R11.1_1
+          FOX_BUILD_TYPE := Unofficial
           OF_SCREEN_H := 1280
           OF_STATUS_H := 48
           OF_STATUS_INDENT_LEFT := 0
