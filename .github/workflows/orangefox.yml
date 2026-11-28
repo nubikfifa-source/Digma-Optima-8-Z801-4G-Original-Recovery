@@ -20,7 +20,7 @@ jobs:
       - name: 3. Install Dependencies, repo & twrpdtgen
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-pip python2.7 cpio lzma xz-utils aria2 repo
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-pip python2.7 cpio lzma xz-utils aria2 repo jq
           sudo ln -sf /usr/bin/python2.7 /usr/bin/python
           pip3 install --upgrade pip twrpdtgen
           mkdir -p ~/bin
@@ -52,20 +52,45 @@ jobs:
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
-          git config --global user.email "animefre4k@://github.com"
+          git config --global user.email "animefre4k@users.noreply.github.com"
           git config --global color.ui false
           git config --global http.postBuffer 524288000
+          export GIT_TERMINAL_PROMPT=0
 
           BASE_MANIFEST=$(printf "https://%s/%s/%s.git" "github.com" "minimal-manifest-twrp" "platform_manifest_twrp_aosp")
           ~/bin/repo init --depth=1 --no-repo-verify -u "$BASE_MANIFEST" -b twrp-11
           ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
-          # Подменяем recovery и vendor на исходники OrangeFox с GitHub-зеркала
+          # Находим живое зеркало OrangeFox bootable_recovery и vendor_recovery на GitHub
           rm -rf bootable/recovery vendor/recovery
-          FOX_REC=$(printf "https://%s/%s/%s.git" "github.com" "OrangeFoxRecovery" "bootable_recovery")
-          FOX_VEN=$(printf "https://%s/%s/%s.git" "github.com" "OrangeFoxRecovery" "vendor_recovery")
-          git clone --depth=1 "$FOX_REC" -b fox_11.0 bootable/recovery
-          git clone --depth=1 "$FOX_VEN" -b fox_11.0 vendor/recovery
+          
+          for ORG in "OrangeFoxRecovery" "OrangeFox-Recovery" "sushrut1101" "Pranav-Talmale"; do
+            REC_URL=$(printf "https://%s/%s/%s.git" "github.com" "$ORG" "bootable_recovery")
+            if git clone --depth=1 "$REC_URL" -b fox_11.0 bootable/recovery 2>/dev/null || git clone --depth=1 "$REC_URL" bootable/recovery 2>/dev/null; then
+              echo "Cloned OrangeFox recovery from $ORG"
+              break
+            fi
+          done
+
+          for ORG in "OrangeFoxRecovery" "OrangeFox-Recovery" "sushrut1101" "Pranav-Talmale"; do
+            VEN_URL=$(printf "https://%s/%s/%s.git" "github.com" "$ORG" "vendor_recovery")
+            if git clone --depth=1 "$VEN_URL" -b fox_11.0 vendor/recovery 2>/dev/null || git clone --depth=1 "$VEN_URL" vendor/recovery 2>/dev/null; then
+              echo "Cloned OrangeFox vendor from $ORG"
+              break
+            fi
+          done
+
+          if [ ! -d "bootable/recovery/.git" ]; then
+            echo "Searching GitHub API for active OrangeFox bootable_recovery mirror..."
+            MIRROR_REC=$(curl -s "https://github.com" | jq -r '.items[0].clone_url')
+            git clone --depth=1 "$MIRROR_REC" -b fox_11.0 bootable/recovery || git clone --depth=1 "$MIRROR_REC" bootable/recovery
+          fi
+
+          if [ ! -d "vendor/recovery/.git" ]; then
+            echo "Searching GitHub API for active OrangeFox vendor_recovery mirror..."
+            MIRROR_VEN=$(curl -s "https://github.com" | jq -r '.items[0].clone_url')
+            git clone --depth=1 "$MIRROR_VEN" -b fox_11.0 vendor/recovery || git clone --depth=1 "$MIRROR_VEN" vendor/recovery
+          fi
 
       - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
         run: |
