@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
-          git config --global user.email "animefre4k@users.noreply.github.com"
+          git config --global user.email "animefre4k@://github.com"
           git config --global color.ui false
           git config --global http.postBuffer 524288000
           export GIT_TERMINAL_PROMPT=0
@@ -70,20 +70,26 @@ jobs:
           git clone --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
           git clone --depth=1 "$REC_1" bootable/recovery
 
-          VEN_1=$(printf "https://%s/%s/%s.git" "github.com" "dhohasaizo" "ORANGEFOX-VENDOR")
-          git clone --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || true
-
-          if [ ! -d "vendor/recovery/.git" ]; then
-            VEN_SEARCH=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://github.com" \
-              | jq -r '.items[0].clone_url // empty')
-            if [ -n "$VEN_SEARCH" ]; then
-              git clone --depth=1 "$VEN_SEARCH" -b fox_11.0 vendor/recovery 2>/dev/null || \
-              git clone --depth=1 "$VEN_SEARCH" vendor/recovery
+          # Ищем актуальный vendor_recovery с темами OrangeFox (ui.xml) на GitHub
+          VEN_SEARCH=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://github.com" \
+            | jq -r '.items[].clone_url // empty')
+          
+          for URL in $VEN_SEARCH; do
+            echo "Trying vendor_recovery from $URL..."
+            rm -rf vendor/recovery
+            if git clone --depth=1 "$URL" -b fox_11.0 vendor/recovery 2>/dev/null || git clone --depth=1 "$URL" vendor/recovery 2>/dev/null; then
+              if find vendor/recovery bootable/recovery -name "ui.xml" | grep -q "ui.xml"; then
+                echo "Success! Found ui.xml in $URL"
+                break
+              fi
             fi
-          fi
+          done
 
-      - name: 7. Copy Device Tree & Patch Makefiles for OrangeFox / TWRP-11
+          echo "Checking ui.xml locations:"
+          find bootable/recovery vendor/ -name "ui.xml" || true
+
+      - name: 7. Copy Device Tree & Patch Makefiles for OrangeFox
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -91,7 +97,6 @@ jobs:
           mkdir -p "$TARGET_DIR"
           cp -r ~/device_tree/$VENDOR/$DEVICE/* "$TARGET_DIR/"
 
-          # Находим правильный common.mk в vendor/ (twrp или recovery) и заменяем vendor/omni/config/common.mk
           cd ~/fox
           COMMON_MK=$(find vendor -maxdepth 3 -name "common.mk" | head -n 1)
           echo "Found common.mk at: $COMMON_MK"
@@ -117,7 +122,8 @@ jobs:
               lines = f.readlines()
           new_lines = []
           for line in lines:
-              if "BOARD_INCLUDE_DTB_IN_BOOTIMG" in line or "BOARD_PREBUILT_DTBIMAGE_DIR" in line:
+              # Удаляем старый TW_THEME и dtb-флаги, которые конфликтуют с OrangeFox
+              if any(k in line for k in ["BOARD_INCLUDE_DTB_IN_BOOTIMG", "BOARD_PREBUILT_DTBIMAGE_DIR", "TW_THEME"]):
                   continue
               line = re.sub(r"--dtb?\s+\S+", "", line)
               new_lines.append(line)
@@ -126,6 +132,10 @@ jobs:
           '
 
           cat << 'EOF' >> "$TARGET_DIR/BoardConfig.mk"
+
+          # Screen Resolution (Auto-selects OrangeFox theme without TW_THEME error)
+          TARGET_SCREEN_WIDTH := 800
+          TARGET_SCREEN_HEIGHT := 1280
 
           # Partition & Size Optimization (Critical for Unisoc 32-40MB limit)
           BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3221225472
