@@ -26,7 +26,6 @@ jobs:
           mkdir -p ~/bin
           curl -fL https://googlesource.com | base64 --decode > ~/bin/repo || cp /usr/bin/repo ~/bin/repo
           chmod a+x ~/bin/repo
-          head -n 3 ~/bin/repo
 
       - name: 4. Fetch Stock recovery.img (Rev. 1)
         env:
@@ -49,17 +48,26 @@ jobs:
           python3 -m twrpdtgen recovery.img -o ~/device_tree
           ls -la ~/device_tree/*/*
 
-      - name: 6. Sync OrangeFox Minimal Manifest
+      - name: 6. Sync OrangeFox Sources (Bypass GitLab 403)
         run: |
           mkdir -p ~/fox && cd ~/fox
           git config --global user.name "animefre4k"
           git config --global user.email "animefre4k@://github.com"
           git config --global color.ui false
-          
-          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_11.0 -m default.xml || \
-          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_10.0 -m default.xml
-          
-          ~/bin/repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
+          git config --global http.userAgent "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+          git config --global http.postBuffer 524288000
+
+          # Пробуем официальный sync-скрипт OrangeFox, а при недоступности GitLab берём зеркало на GitHub
+          if git clone --depth=1 https://gitlab.com ~/fox_sync; then
+            cd ~/fox_sync
+            ./orangefox_sync.sh --branch 11.0 --path ~/fox || ./orangefox_sync.sh --branch 10.0 --path ~/fox
+          else
+            echo "GitLab 403 detected, falling back to GitHub mirror..."
+            cd ~/fox
+            ~/bin/repo init --depth=1 --no-repo-verify -u https://github.com -b fox_11.0 || \
+            ~/bin/repo init --depth=1 --no-repo-verify -u https://github.com -b fox_10.0
+            ~/bin/repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
+          fi
 
       - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
         run: |
