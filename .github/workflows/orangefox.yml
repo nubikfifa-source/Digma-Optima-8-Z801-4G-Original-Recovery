@@ -1,0 +1,143 @@
+name: Build OrangeFox Recovery (TS8227PL / SC9863A)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_orangefox:
+    name: Compile OrangeFox Recovery from Source (Rev. 1)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Maximize Disk Space for OrangeFox Build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          sudo apt-get clean
+          df -h
+
+      - name: 3. Install Dependencies & twrpdtgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-pip python2.7 cpio lzma xz-utils aria2
+          sudo ln -sf /usr/bin/python2.7 /usr/bin/python
+          pip3 install --upgrade pip twrpdtgen
+          mkdir -p ~/bin
+          curl -s https://googleapis.com -o ~/bin/repo
+          chmod a+x ~/bin/repo
+
+      - name: 4. Fetch Stock recovery.img (Rev. 1)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ~/stock
+          gh release download 1.0 --repo "nubikfifa-source/Digma-Optima-8-Z801-4G-Original-Recovery" --pattern "recovery.img" --dir ~/stock || true
+          if [ ! -f ~/stock/recovery.img ]; then
+            if [ -f recovery.img ]; then
+              cp recovery.img ~/stock/recovery.img
+            else
+              echo "ERROR: recovery.img not found!"
+              exit 1
+            fi
+          fi
+
+      - name: 5. Generate Device Tree with twrpdtgen
+        run: |
+          cd ~/stock
+          python3 -m twrpdtgen recovery.img -o ~/device_tree
+          ls -la ~/device_tree/*/*
+
+      - name: 6. Sync OrangeFox Minimal Manifest (fox_11.0)
+        run: |
+          mkdir -p ~/fox && cd ~/fox
+          git config --global user.name "animefre4k"
+          git config --global user.email "animefre4k@://github.com"
+          git config --global color.ui false
+          
+          ~/bin/repo init --depth=1 --no-repo-verify -u https://gitlab.com -b fox_11.0
+          ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+
+      - name: 7. Copy Device Tree & Apply Unisoc SC9863A + OrangeFox Flags
+        run: |
+          VENDOR=$(ls ~/device_tree | head -n 1)
+          DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
+          TARGET_DIR=~/fox/device/$VENDOR/$DEVICE
+          mkdir -p "$TARGET_DIR"
+          cp -r ~/device_tree/$VENDOR/$DEVICE/* "$TARGET_DIR/"
+
+          BOARD_CFG="$TARGET_DIR/BoardConfig.mk"
+
+          python3 -c '
+          import os, re
+          cfg_path = os.path.expanduser("'"$BOARD_CFG"'")
+          with open(cfg_path, "r") as f:
+              lines = f.readlines()
+          new_lines = []
+          for line in lines:
+              if "BOARD_INCLUDE_DTB_IN_BOOTIMG" in line or "BOARD_PREBUILT_DTBIMAGE_DIR" in line:
+                  continue
+              line = re.sub(r"--dtb?\s+\S+", "", line)
+              new_lines.append(line)
+          with open(cfg_path, "w") as f:
+              f.writelines(new_lines)
+          '
+
+          cat << 'EOF' >> "$BOARD_CFG"
+
+          # Partition & Size Optimization (Critical for Unisoc 32-40MB limit)
+          BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3221225472
+          BOARD_VENDORIMAGE_PARTITION_SIZE := 1073741824
+          BOARD_PRODUCTIMAGE_PARTITION_SIZE := 1073741824
+          BOARD_RAMDISK_USE_LZMA := true
+          LZMA_RAMDISK_TARGETS := recovery
+          TW_EXTRA_LANGUAGES := false
+          TW_EXCLUDE_DEFAULT_USB_INIT := true
+          TW_NO_SCREEN_BLANK := true
+
+          # Unisoc SC9863A Display & Backlight Fixes
+          TW_BRIGHTNESS_PATH := "/sys/class/backlight/sprd_backlight/brightness"
+          TW_MAX_BRIGHTNESS := 255
+          TW_DEFAULT_BRIGHTNESS := 150
+          TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
+
+          # OrangeFox Specific Flags (Tablet / No Notch / Lightweight)
+          OF_MAINTAINER := "animefre4k"
+          FOX_VERSION := "R11.1_1"
+          FOX_BUILD_TYPE := "Unofficial"
+          OF_SCREEN_H := 1280
+          OF_STATUS_H := 48
+          OF_STATUS_INDENT_LEFT := 0
+          OF_STATUS_INDENT_RIGHT := 0
+          OF_HIDE_NOTCH := 1
+          OF_ALLOW_DISABLE_NAVBAR := 0
+          OF_USE_MAGISKBOOT := 1
+          OF_USE_MAGISKBOOT_FOR_ALL_PATCHES := 1
+          OF_NO_TREBLE_COMPATIBILITY_CHECK := 1
+          OF_DONT_PATCH_ENCRYPTED_DEVICE := 1
+          FOX_DELETE_AROMAFM := 1
+          EOF
+
+          echo "VENDOR=$VENDOR" >> $GITHUB_ENV
+          echo "DEVICE=$DEVICE" >> $GITHUB_ENV
+
+      - name: 8. Compile OrangeFox Recovery Image
+        run: |
+          cd ~/fox
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          export FOX_BUILD_DEVICE=${DEVICE}
+          source build/envsetup.sh
+          lunch omni_${DEVICE}-eng || lunch twrp_${DEVICE}-eng
+          mka recoveryimage -j$(nproc --all)
+          
+          mkdir -p $GITHUB_WORKSPACE/out_fox
+          cp out/target/product/${DEVICE}/recovery.img $GITHUB_WORKSPACE/out_fox/OrangeFox-${DEVICE}-Rev1.img
+          ls -lh $GITHUB_WORKSPACE/out_fox/
+
+      - name: 9. Upload Compiled OrangeFox Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox_TS8227PL_Rev1
+          path: out_fox/OrangeFox-*.img
+          if-no-files-found: error
