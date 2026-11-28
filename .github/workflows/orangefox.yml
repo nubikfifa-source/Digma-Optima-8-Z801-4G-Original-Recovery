@@ -19,10 +19,10 @@ jobs:
 
       - name: 3. Install Dependencies, repo & twrpdtgen
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-pip python2.7 cpio lzma xz-utils aria2 repo
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3-pip python2.7 cpio lzma xz-utils aria2 repo
           sudo ln -sf /usr/bin/python2.7 /usr/bin/python
-          pip3 install --upgrade pip twrpdtgen
+          pip3 install -q --upgrade pip twrpdtgen
           mkdir -p ~/bin
           cp /usr/bin/repo ~/bin/repo
           chmod a+x ~/bin/repo
@@ -58,23 +58,23 @@ jobs:
           export GIT_TERMINAL_PROMPT=0
 
           BASE_MANIFEST=$(printf "https://%s/%s/%s.git" "github.com" "minimal-manifest-twrp" "platform_manifest_twrp_aosp")
-          ~/bin/repo init --depth=1 --no-repo-verify -u "$BASE_MANIFEST" -b twrp-11
-          ~/bin/repo sync -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
+          ~/bin/repo init -q --depth=1 --no-repo-verify -u "$BASE_MANIFEST" -b twrp-11
+          ~/bin/repo sync -q -c -j$(nproc --all) --force-sync --no-clone-bundle --no-tags
 
           rm -rf bootable/recovery vendor/recovery
 
           REC_1=$(printf "https://%s/%s/%s.git" "github.com" "Ctapchuk" "android_bootable_recovery-OFRP")
-          git clone --depth=1 "$REC_1" -b fox_11.0 bootable/recovery 2>/dev/null || \
-          git clone --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
-          git clone --depth=1 "$REC_1" bootable/recovery
+          git clone -q --depth=1 "$REC_1" -b fox_11.0 bootable/recovery 2>/dev/null || \
+          git clone -q --depth=1 "$REC_1" -b fox_12.1 bootable/recovery 2>/dev/null || \
+          git clone -q --depth=1 "$REC_1" bootable/recovery
 
           VEN_1=$(printf "https://%s/%s/%s.git" "github.com" "dhohasaizo" "ORANGEFOX-VENDOR")
           VEN_2=$(printf "https://%s/%s/%s.git" "github.com" "OrangeFox-mirror" "vendor_recovery")
-          git clone --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || \
-          git clone --depth=1 "$VEN_2" -b fox_11.0 vendor/recovery 2>/dev/null || \
-          git clone --depth=1 "$VEN_2" vendor/recovery || true
+          git clone -q --depth=1 "$VEN_1" vendor/recovery 2>/dev/null || \
+          git clone -q --depth=1 "$VEN_2" -b fox_11.0 vendor/recovery 2>/dev/null || \
+          git clone -q --depth=1 "$VEN_2" vendor/recovery || true
 
-      - name: 7. Copy Device Tree, Fix Theme ui.xml & Patch Makefiles
+      - name: 7. Copy Device Tree, Fix Theme & Fix DTB Header Error
         run: |
           VENDOR=$(ls ~/device_tree | head -n 1)
           DEVICE=$(ls ~/device_tree/$VENDOR | head -n 1)
@@ -85,20 +85,18 @@ jobs:
           cd ~/fox
 
           EXISTING_UI=$(find bootable/recovery vendor -name "ui.xml" 2>/dev/null | head -n 1)
-          echo "Found existing ui.xml at: $EXISTING_UI"
           if [ -n "$EXISTING_UI" ]; then
             UI_DIR=$(dirname "$EXISTING_UI")
             mkdir -p bootable/recovery/gui/theme/portrait_hdpi
             cp -rn "$UI_DIR"/* bootable/recovery/gui/theme/portrait_hdpi/ || true
           else
             TWRP_REC=$(printf "https://%s/%s/%s.git" "github.com" "TeamWin" "android_bootable_recovery")
-            git clone --depth=1 "$TWRP_REC" -b android-11 /tmp/twrp_ref
+            git clone -q --depth=1 "$TWRP_REC" -b android-11 /tmp/twrp_ref
             mkdir -p bootable/recovery/gui/theme
             cp -rn /tmp/twrp_ref/gui/theme/* bootable/recovery/gui/theme/
           fi
 
           COMMON_MK=$(find vendor -maxdepth 3 -name "common.mk" | head -n 1)
-          echo "Found common.mk at: $COMMON_MK"
 
           python3 -c '
           import glob, os, re
@@ -121,15 +119,26 @@ jobs:
               lines = f.readlines()
           new_lines = []
           for line in lines:
-              if any(k in line for k in ["BOARD_INCLUDE_DTB_IN_BOOTIMG", "BOARD_PREBUILT_DTBIMAGE_DIR", "TW_THEME"]):
+              # Убираем BOARD_BOOTIMG_HEADER_VERSION и пустые DTB флаги, вызывающие ValueError: DTB image must not be empty
+              if any(k in line for k in [
+                  "BOARD_INCLUDE_DTB_IN_BOOTIMG",
+                  "BOARD_PREBUILT_DTBIMAGE_DIR",
+                  "BOARD_PREBUILT_DTB",
+                  "BOARD_BOOTIMG_HEADER_VERSION",
+                  "TW_THEME"
+              ]):
                   continue
               line = re.sub(r"--dtb?\s+\S+", "", line)
+              line = re.sub(r"--header_version\s+\S+", "", line)
               new_lines.append(line)
           with open(cfg_path, "w") as f:
               f.writelines(new_lines)
           '
 
           cat << 'EOF' >> "$TARGET_DIR/BoardConfig.mk"
+
+          # Force Header Version 0 (Fixes mkbootimg "DTB image must not be empty")
+          BOARD_BOOTIMG_HEADER_VERSION := 0
 
           # Theme & Screen Resolution
           TW_THEME := portrait_hdpi
@@ -172,7 +181,7 @@ jobs:
           echo "VENDOR=$VENDOR" >> $GITHUB_ENV
           echo "DEVICE=$DEVICE" >> $GITHUB_ENV
 
-      - name: 8. Compile OrangeFox Recovery Image
+      - name: 8. Compile OrangeFox Recovery Image (Compact Progress Log)
         run: |
           cd ~/fox
           export ALLOW_MISSING_DEPENDENCIES=true
@@ -180,7 +189,19 @@ jobs:
           export FOX_BUILD_DEVICE=${DEVICE}
           source build/envsetup.sh
           lunch omni_${DEVICE}-eng || lunch twrp_${DEVICE}-eng
-          mka recoveryimage -j$(nproc --all)
+          
+          set -o pipefail
+          mka recoveryimage -j$(nproc --all) 2>&1 | awk '
+            /^\[ *[0-9]+%/ {
+              match($0, /^\[ *[0-9]+%/);
+              pct = substr($0, RSTART, RLENGTH);
+              if (pct != last_pct) { print pct "]"; fflush(); last_pct = pct; }
+              next
+            }
+            /(^FAILED:|error:|Error:|ValueError:|ninja: build stopped|#### failed|#### build completed)/ {
+              print $0; fflush();
+            }
+          '
           
           mkdir -p $GITHUB_WORKSPACE/out_fox
           cp out/target/product/${DEVICE}/recovery.img $GITHUB_WORKSPACE/out_fox/OrangeFox-${DEVICE}-Rev1.img
