@@ -1,203 +1,1178 @@
-name: Build Portable spd_dump (Multi-OS Selector)
+# .github/workflows/build-spd-studio.yml
+# ============================================================================
+#  SPD Studio • portable spd_dump (Spreadtrum / Unisoc) + neon tkinter GUI
+#  Ручной запуск: Actions → "Build SPD Studio" → Run workflow
+#  Основной артефакт: spd-studio-macos-x86_64 (Intel macOS 10.15+)
+#  Опционально: Apple Silicon / Linux / Windows (флаги при запуске)
+# ============================================================================
+name: Build SPD Studio
 
 on:
   workflow_dispatch:
     inputs:
-      target_os:
-        description: 'Выберите целевую систему (или all для всех 4)'
-        required: true
-        default: 'macos-intel'
-        type: choice
-        options:
-          - macos-intel
-          - macos-arm64
-          - linux-x64
-          - windows-x64
-          - all
+      apple_silicon:
+        description: "Дополнительно собрать под Apple Silicon (arm64, macOS 11+)"
+        type: boolean
+        default: false
+      linux:
+        description: "Дополнительно собрать под Linux x86_64"
+        type: boolean
+        default: false
+      windows:
+        description: "Дополнительно собрать под Windows x86_64 (MinGW)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LIBUSB_VERSION: "1.0.27"
 
 jobs:
-  # 1. macOS Intel (x86_64)
-  build_macos_intel:
-    if: ${{ github.event.inputs.target_os == 'macos-intel' || github.event.inputs.target_os == 'all' }}
-    name: Compile spd_dump for Intel macOS (x86_64)
+  # ==========================================================================
+  # 1) Генерация мега-красивого GUI (spd_studio.py) прямо внутри run-шага
+  # ==========================================================================
+  gui:
+    name: Generate SPD Studio GUI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate spd_studio.py (stdlib tkinter, neon dark theme)
+        shell: bash
+        run: |
+          mkdir -p gui
+          cat > gui/spd_studio.py << 'EOF'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """SPD Studio — неоновый GUI для spd_dump (Spreadtrum / Unisoc).
+          Только стандартная библиотека Python (tkinter). macOS / Linux / Windows.
+          Фон #0F111A, карточки #1A1D2E, акценты #00E5FF и #7C4DFF."""
+          import json
+          import os
+          import queue
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import tkinter as tk
+          from tkinter import filedialog, messagebox, ttk
+
+          IS_MAC = sys.platform == "darwin"
+          IS_WIN = sys.platform.startswith("win")
+
+          BG = "#0F111A"; CARD = "#1A1D2E"; CARD2 = "#151827"; WELL = "#0B0E17"
+          BORDER = "#262B45"; CYAN = "#00E5FF"; VIOLET = "#7C4DFF"
+          GREEN = "#3DFFA2"; RED = "#FF3D71"; AMBER = "#FFC24D"
+          TXT = "#E8ECFF"; TXT2 = "#9AA3C7"; DIM = "#5A6285"
+
+          FONT = "Helvetica Neue" if IS_MAC else ("Segoe UI" if IS_WIN else "DejaVu Sans")
+          MONO = "Menlo" if IS_MAC else ("Consolas" if IS_WIN else "DejaVu Sans Mono")
+          CFG_PATH = os.path.join(os.path.expanduser("~"), ".spd_studio.json")
+          PARTS = ["recovery", "boot", "vbmeta", "system", "userdata"]
+          KEXT_RE = "usbserial|ch34|cp210|ftdi|cdc|silabs|wch|pl2303"
+
+
+          def rr_points(x1, y1, x2, y2, r):
+              return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r,
+                      x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
+                      x1, y1 + r, x1, y1]
+
+
+          class NeonButton(tk.Canvas):
+              """Кастомная скруглённая кнопка на tk.Canvas с неоновым hover-свечением."""
+              def __init__(self, master, text, command=None, width=190, height=40,
+                           fill="#232946", hover="#2B3358", fg=TXT,
+                           outline=BORDER, glow=None, radius=13, fsize=11, bold=True):
+                  super().__init__(master, width=width, height=height,
+                                   bg=master.cget("bg"), highlightthickness=0,
+                                   bd=0, cursor="hand2")
+                  self.command = command
+                  self.text = text
+                  self.fill = fill; self.hover = hover; self.fg = fg
+                  self.outline = outline; self.glow = glow or outline
+                  self.radius = radius
+                  self.font = (FONT, fsize, "bold" if bold else "normal")
+                  self._in = False; self._down = False
+                  self.bind("<Enter>", self._on_enter)
+                  self.bind("<Leave>", self._on_leave)
+                  self.bind("<ButtonPress-1>", self._on_press)
+                  self.bind("<ButtonRelease-1>", self._on_release)
+                  self._draw()
+
+              def _draw(self):
+                  self.delete("all")
+                  w = int(self["width"]); h = int(self["height"])
+                  active = self._in or self._down
+                  f = self.hover if active else self.fill
+                  ol = self.glow if active else self.outline
+                  self.create_polygon(rr_points(1, 1, w - 1, h - 1, self.radius),
+                                      smooth=True, splinesteps=24,
+                                      fill=f, outline=ol, width=2 if active else 1)
+                  dy = 1 if self._down else 0
+                  self.create_text(w // 2, h // 2 + dy, text=self.text,
+                                   fill=self.fg, font=self.font)
+
+              def _on_enter(self, _):
+                  self._in = True; self._draw()
+
+              def _on_leave(self, _):
+                  self._in = False; self._down = False; self._draw()
+
+              def _on_press(self, _):
+                  self._down = True; self._draw()
+
+              def _on_release(self, e):
+                  was = self._down
+                  self._down = False; self._draw()
+                  if was and self.command and 0 <= e.x <= int(self["width"]) and 0 <= e.y <= int(self["height"]):
+                      self.command()
+
+
+          class StatusDot(tk.Canvas):
+              """Цветной индикатор подключения: серый / циан (пульс) / зелёный / красный."""
+              COLORS = {"idle": DIM, "connecting": CYAN, "connected": GREEN, "error": RED}
+
+              def __init__(self, master):
+                  super().__init__(master, width=22, height=22,
+                                   bg=master.cget("bg"), highlightthickness=0, bd=0)
+                  self.state = "idle"; self._job = None; self._phase = False
+                  self._redraw()
+
+              def set(self, state):
+                  self.state = state
+                  if self._job:
+                      self.after_cancel(self._job); self._job = None
+                  self._phase = False
+                  self._redraw()
+                  if state == "connecting":
+                      self._tick()
+
+              def _tick(self):
+                  self._phase = not self._phase
+                  self._redraw()
+                  self._job = self.after(450, self._tick)
+
+              def _redraw(self):
+                  self.delete("all")
+                  c = self.COLORS.get(self.state, DIM)
+                  ring = WELL if (self.state == "connecting" and self._phase) else c
+                  self.create_oval(2, 2, 20, 20, outline=ring, width=2)
+                  self.create_oval(6, 6, 16, 16, fill=c, outline="")
+
+
+          class FileCard(tk.Frame):
+              """Карточка выбора файла с неоновым заголовком и адресом загрузки."""
+              def __init__(self, master, title, hint, var, kinds):
+                  super().__init__(master, bg=CARD2, highlightbackground=BORDER,
+                                   highlightthickness=1, padx=12, pady=10)
+                  self.var = var; self.kinds = kinds
+                  top = tk.Frame(self, bg=CARD2); top.pack(fill="x")
+                  tk.Label(top, text=title, bg=CARD2, fg=CYAN,
+                           font=(FONT, 10, "bold")).pack(side="left")
+                  tk.Label(top, text=hint, bg=CARD2, fg=VIOLET,
+                           font=(MONO, 9, "bold")).pack(side="right")
+                  tk.Label(self, textvariable=var, bg=CARD2, fg=TXT2,
+                           font=(MONO, 9), anchor="w", wraplength=380,
+                           justify="left").pack(fill="x", pady=(6, 8))
+                  NeonButton(self, "Обзор…", self.browse, width=120, height=32,
+                             fsize=10, glow=VIOLET).pack(anchor="w")
+
+              def browse(self):
+                  p = filedialog.askopenfilename(parent=self, filetypes=self.kinds)
+                  if p:
+                      self.var.set(p)
+
+
+          class App:
+              def __init__(self, root):
+                  self.root = root
+                  self.proc = None
+                  self.q = queue.Queue()
+                  self.state = "idle"
+                  self.hist = []; self.hi = 0
+                  self.bin_var = tk.StringVar(value="(не выбран)")
+                  self.f1_var = tk.StringVar(value="(не выбран)")
+                  self.f2_var = tk.StringVar(value="(не выбран)")
+                  self.img_var = tk.StringVar(value="(не выбран)")
+                  self.part_var = tk.StringVar(value="recovery")
+                  self.auto_prep = tk.BooleanVar(value=True)
+                  root.title("SPD Studio — spd_dump • Unisoc / Spreadtrum")
+                  root.configure(bg=BG)
+                  root.geometry("1180x820")
+                  root.minsize(1040, 700)
+                  self._styles()
+                  self._build()
+                  self._load_cfg()
+                  self.log("sys", "SPD Studio готов к работе.")
+                  self.log("dim", "Выберите бинарник spd_dump, FDL1 (0x5500), FDL2 (0x9efffe00) и образ прошивки.")
+                  if IS_MAC:
+                      self.log("dim", "macOS: перед запуском — xattr -cr, chmod +x и выгрузка конфликтующих kext (запрос пароля администратора).")
+                  elif IS_WIN:
+                      self.log("dim", "Windows: для BROM-режима может понадобиться WinUSB-драйвер (например, Zadig).")
+                  else:
+                      self.log("dim", "Linux: убедитесь, что у пользователя есть доступ к USB (udev-правила).")
+                  root.protocol("WM_DELETE_WINDOW", self._on_close)
+                  root.after(80, self._poll)
+
+              # ---------- интерфейс ----------
+              def _styles(self):
+                  st = ttk.Style()
+                  try:
+                      st.theme_use("clam")
+                  except Exception:
+                      pass
+                  st.configure("Dark.TCombobox", fieldbackground=WELL, background=CARD,
+                               foreground=TXT, arrowcolor=CYAN, bordercolor=BORDER,
+                               lightcolor=BORDER, darkcolor=BORDER,
+                               selectbackground=VIOLET, selectforeground=TXT)
+                  self.root.option_add("*TCombobox*Listbox.background", WELL)
+                  self.root.option_add("*TCombobox*Listbox.foreground", TXT)
+                  self.root.option_add("*TCombobox*Listbox.selectBackground", VIOLET)
+                  self.root.option_add("*TCombobox*Listbox.selectForeground", TXT)
+
+              def _card_title(self, parent, text, color):
+                  row = tk.Frame(parent, bg=parent.cget("bg"))
+                  row.pack(fill="x")
+                  tk.Frame(row, bg=color, width=4, height=16).pack(side="left", padx=(0, 8))
+                  tk.Label(row, text=text, bg=parent.cget("bg"), fg=color,
+                           font=(FONT, 11, "bold")).pack(side="left")
+                  return row
+
+              def _build(self):
+                  head = tk.Frame(self.root, bg=BG)
+                  head.pack(fill="x", padx=18, pady=(16, 6))
+                  tk.Label(head, text="SPD", bg=BG, fg=CYAN,
+                           font=(FONT, 24, "bold")).pack(side="left")
+                  tk.Label(head, text="STUDIO", bg=BG, fg=VIOLET,
+                           font=(FONT, 24, "bold")).pack(side="left", padx=(6, 0))
+                  tk.Label(head, text="  •  Unisoc / Spreadtrum flash suite",
+                           bg=BG, fg=DIM, font=(FONT, 11)).pack(side="left", padx=(10, 0), pady=(8, 0))
+                  right = tk.Frame(head, bg=BG); right.pack(side="right")
+                  self.status_lbl = tk.Label(right, text="Отключено", bg=BG, fg=DIM,
+                                             font=(FONT, 11, "bold"))
+                  self.status_lbl.pack(side="right", padx=(8, 0))
+                  self.dot = StatusDot(right); self.dot.pack(side="right", pady=(4, 0))
+
+                  div = tk.Canvas(self.root, height=2, bg=BG, highlightthickness=0)
+                  div.pack(fill="x", padx=18)
+
+                  def _div(e):
+                      div.delete("all")
+                      div.create_rectangle(0, 0, e.width // 2, 2, fill=CYAN, width=0)
+                      div.create_rectangle(e.width // 2, 0, e.width, 2, fill=VIOLET, width=0)
+                  div.bind("<Configure>", _div)
+
+                  body = tk.Frame(self.root, bg=BG)
+                  body.pack(fill="x", padx=18, pady=12)
+                  body.grid_columnconfigure(0, weight=0)
+                  body.grid_columnconfigure(1, weight=1)
+
+                  files = tk.Frame(body, bg=CARD, highlightbackground=BORDER,
+                                   highlightthickness=1, padx=14, pady=12)
+                  files.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
+                  self._card_title(files, "ФАЙЛЫ ПРОШИВКИ", CYAN)
+                  FileCard(files, "Бинарник spd_dump", "portable", self.bin_var,
+                           [("Все файлы", "*")]).pack(fill="x", pady=(8, 8))
+                  FileCard(files, "FDL1 — первый загрузчик", "0x5500", self.f1_var,
+                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")]).pack(fill="x", pady=(0, 8))
+                  FileCard(files, "FDL2 — второй загрузчик", "0x9efffe00", self.f2_var,
+                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")]).pack(fill="x", pady=(0, 8))
+                  FileCard(files, "Образ раздела", ".img / .bin", self.img_var,
+                           [("IMG", "*.img"), ("BIN", "*.bin"), ("Все файлы", "*")]).pack(fill="x")
+
+                  acts = tk.Frame(body, bg=CARD, highlightbackground=BORDER,
+                                  highlightthickness=1, padx=14, pady=12)
+                  acts.grid(row=0, column=1, sticky="nsew")
+                  self._card_title(acts, "БЫСТРЫЕ КОМАНДЫ", VIOLET)
+                  row = tk.Frame(acts, bg=CARD); row.pack(fill="x", pady=(10, 4))
+                  tk.Label(row, text="Раздел:", bg=CARD, fg=TXT2,
+                           font=(FONT, 11)).pack(side="left")
+                  ttk.Combobox(row, textvariable=self.part_var, values=PARTS,
+                               style="Dark.TCombobox", width=18,
+                               font=(MONO, 11)).pack(side="left", padx=(8, 0))
+                  grid = tk.Frame(acts, bg=CARD); grid.pack(fill="x", pady=(8, 4))
+                  for c in range(2):
+                      grid.grid_columnconfigure(c, weight=1, uniform="btn")
+                  NeonButton(grid, "⚡ Подключить FDL1+FDL2", self.cmd_connect,
+                             width=432, height=46, fill=CYAN, hover="#66F2FF",
+                             fg="#041018", outline=CYAN, glow="#B9FBFF",
+                             fsize=12).grid(row=0, column=0, columnspan=2, pady=(0, 10))
+                  NeonButton(grid, "📜 Список разделов (part_list)", self.cmd_partlist,
+                             width=210, glow=CYAN).grid(row=1, column=0, padx=(0, 6), pady=4)
+                  NeonButton(grid, "⬆ Прошить раздел (w)", self.cmd_write,
+                             width=210, glow=CYAN).grid(row=1, column=1, padx=(6, 0), pady=4)
+                  NeonButton(grid, "⬇ Считать дамп (r)", self.cmd_read,
+                             width=210, glow=CYAN).grid(row=2, column=0, padx=(0, 6), pady=4)
+                  NeonButton(grid, "🧨 Стереть (e)", self.cmd_erase,
+                             width=210, fg=AMBER, glow=AMBER).grid(row=2, column=1, padx=(6, 0), pady=4)
+                  NeonButton(grid, "🔄 Перезагрузка (reset)", self.cmd_reset,
+                             width=210, glow=VIOLET).grid(row=3, column=0, padx=(0, 6), pady=4)
+                  NeonButton(grid, "⛔ Стоп", self.cmd_stop, width=210,
+                             fill="#3A1B2E", hover="#4A2138", fg=RED,
+                             outline=RED, glow="#FF7AA6").grid(row=3, column=1, padx=(6, 0), pady=4)
+                  prep = tk.Frame(acts, bg=CARD); prep.pack(fill="x", pady=(10, 0))
+                  NeonButton(prep, "🛠 Подготовка macOS (kext + карантин)", self.cmd_prep,
+                             width=300, height=38, fill=VIOLET, hover="#9A78FF",
+                             fg="#FFFFFF", outline=VIOLET, glow="#C9B4FF").pack(side="left")
+                  tk.Checkbutton(prep, text="Авто перед подключением", variable=self.auto_prep,
+                                 bg=CARD, fg=TXT2, activebackground=CARD, activeforeground=TXT,
+                                 selectcolor=WELL, font=(FONT, 10), bd=0,
+                                 highlightthickness=0).pack(side="left", padx=12)
+
+                  term = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER,
+                                  highlightthickness=1, padx=14, pady=12)
+                  term.pack(fill="both", expand=True, padx=18, pady=(0, 16))
+                  trow = self._card_title(term, "ИНТЕРАКТИВНЫЙ ТЕРМИНАЛ", CYAN)
+                  tk.Label(trow, text="stdin → spd_dump • живой цветной лог",
+                           bg=CARD, fg=DIM, font=(FONT, 9)).pack(side="left", padx=10)
+                  NeonButton(trow, "Очистить", self.clear_log, width=100, height=28,
+                             fsize=9, bold=False).pack(side="right")
+                  tw = tk.Frame(term, bg=WELL); tw.pack(fill="both", expand=True, pady=(8, 8))
+                  self.txt = tk.Text(tw, bg=WELL, fg=TXT, insertbackground=CYAN,
+                                     relief="flat", font=(MONO, 11), wrap="word",
+                                     state="disabled", padx=10, pady=8,
+                                     spacing1=1, spacing3=1)
+                  sb = tk.Scrollbar(tw, command=self.txt.yview, bg=CARD,
+                                    troughcolor=WELL, activebackground=VIOLET,
+                                    highlightthickness=0, bd=0)
+                  self.txt.configure(yscrollcommand=sb.set)
+                  sb.pack(side="right", fill="y")
+                  self.txt.pack(side="left", fill="both", expand=True)
+                  for tag, col in (("cmd", CYAN), ("out", "#C9D4F2"), ("ok", GREEN),
+                                   ("err", RED), ("warn", AMBER), ("sys", VIOLET),
+                                   ("dim", DIM)):
+                      self.txt.tag_configure(tag, foreground=col)
+                  self.txt.tag_configure("cmd", font=(MONO, 11, "bold"))
+                  irow = tk.Frame(term, bg=CARD); irow.pack(fill="x")
+                  self.entry = tk.Entry(irow, bg=WELL, fg=TXT, insertbackground=CYAN,
+                                        relief="flat", font=(MONO, 11),
+                                        highlightthickness=1, highlightbackground=BORDER,
+                                        highlightcolor=CYAN)
+                  self.entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 10))
+                  self.entry.bind("<Return>", self._entry_send)
+                  self.entry.bind("<Up>", self._hist_up)
+                  self.entry.bind("<Down>", self._hist_down)
+                  NeonButton(irow, "Отправить ➤", self._entry_send, width=140, height=38,
+                             fill="#12303A", hover="#17404E", fg=CYAN,
+                             outline=CYAN, glow="#8FF7FF").pack(side="right")
+
+              # ---------- лог / статус ----------
+              def log(self, tag, text):
+                  self.txt.configure(state="normal")
+                  self.txt.insert("end", text + "\n", tag)
+                  if float(self.txt.index("end-1c")) > 5000:
+                      self.txt.delete("1.0", "500.0")
+                  self.txt.configure(state="disabled")
+                  self.txt.see("end")
+
+              def clear_log(self):
+                  self.txt.configure(state="normal")
+                  self.txt.delete("1.0", "end")
+                  self.txt.configure(state="disabled")
+
+              def set_status(self, state, text):
+                  self.state = state
+                  self.dot.set(state)
+                  col = {"idle": DIM, "connecting": CYAN,
+                         "connected": GREEN, "error": RED}.get(state, DIM)
+                  self.status_lbl.configure(text=text, fg=col)
+
+              def _handle_line(self, line):
+                  low = line.lower()
+                  tag = "out"
+                  if re.search(r"error|fail|timeout|ошибк|не удалось", low):
+                      tag = "err"
+                  elif re.search(r"\bok\b|success|done|готов|заверш", low):
+                      tag = "ok"
+                  self.log(tag, line)
+                  if self.state == "connecting":
+                      if "fdl1" in low:
+                          self.set_status("connecting", "Загрузка FDL1…")
+                      elif "fdl2" in low:
+                          self.set_status("connecting", "Загрузка FDL2…")
+                      if ("exec" in low and re.search(r"ok|done", low)) or "interactive" in low or line.strip() == ">":
+                          self.set_status("connected", "Подключено (FDL2)")
+
+              def _poll(self):
+                  try:
+                      while True:
+                          kind, payload = self.q.get_nowait()
+                          if kind == "log":
+                              self.log(payload[0], payload[1])
+                          elif kind == "line":
+                              self._handle_line(payload)
+                          elif kind == "status":
+                              self.set_status(payload[0], payload[1])
+                          elif kind == "exit":
+                              if payload == 0:
+                                  self.log("dim", "spd_dump завершил работу (код 0).")
+                                  self.set_status("idle", "Отключено")
+                              else:
+                                  self.log("err", "spd_dump завершился с кодом %s" % payload)
+                                  self.set_status("error", "Ошибка / отключено")
+                              self.proc = None
+                  except queue.Empty:
+                      pass
+                  self.root.after(80, self._poll)
+
+              # ---------- macOS-подготовка ----------
+              def _mac_prepare(self, binary):
+                  if binary and os.path.isfile(binary):
+                      self.q.put(("log", ("sys", "macOS: снятие карантина и установка прав…")))
+                      try:
+                          subprocess.run(["xattr", "-cr", binary], capture_output=True, timeout=60)
+                          os.chmod(binary, 0o755)
+                          self.q.put(("log", ("ok", "Карантин снят (xattr -cr), chmod +x выполнен.")))
+                      except Exception as e:
+                          self.q.put(("log", ("warn", "xattr/chmod: %s" % e)))
+                  if not self.auto_prep.get():
+                      self.q.put(("log", ("dim", "Выгрузка kext пропущена (авто-подготовка выключена).")))
+                      return
+                  script = "#!/bin/sh\n"
+                  script += "echo '--- Конфликтующие USB-kext ---'\n"
+                  script += "kextstat | grep -iE '%s' || echo '(не найдены)'\n" % KEXT_RE
+                  script += "kextstat | grep -iE '%s' | awk '{print $6}' | while read -r b; do\n" % KEXT_RE
+                  script += "  [ -n \"$b\" ] || continue\n"
+                  script += "  echo \"kextunload -b $b\"\n"
+                  script += "  kextunload -b \"$b\" 2>&1 || true\n"
+                  script += "done\n"
+                  script += "echo '--- Подготовка завершена ---'\n"
+                  fd, path = tempfile.mkstemp(suffix=".sh", prefix="spd_studio_")
+                  with os.fdopen(fd, "w") as f:
+                      f.write(script)
+                  self.q.put(("log", ("warn", "Запрос прав администратора через osascript…")))
+                  try:
+                      r = subprocess.run(
+                          ["osascript", "-e",
+                           'do shell script "/bin/sh %s" with administrator privileges' % path],
+                          capture_output=True, text=True, timeout=600)
+                      for ln in (r.stdout or "").splitlines():
+                          self.q.put(("log", ("dim", ln)))
+                      if r.returncode != 0:
+                          self.q.put(("log", ("warn", "osascript: " + (r.stderr or "").strip())))
+                          self.q.put(("log", ("warn", "Часть kext могла не выгрузиться (SIP/занятость). Продолжаем.")))
+                      else:
+                          self.q.put(("log", ("ok", "Подготовка драйверов завершена.")))
+                  except subprocess.TimeoutExpired:
+                      self.q.put(("log", ("warn", "Таймаут ожидания прав администратора.")))
+                  finally:
+                      try:
+                          os.unlink(path)
+                      except OSError:
+                          pass
+
+              # ---------- процесс spd_dump ----------
+              def _connect_worker(self, binary, f1, f2):
+                  try:
+                      if IS_MAC:
+                          self._mac_prepare(binary)
+                      args = [binary, "--wait", "60",
+                              "fdl", f1, "0x5500",
+                              "fdl", f2, "0x9efffe00",
+                              "exec", "interact"]
+                      self.q.put(("log", ("sys", "Запуск: " + " ".join(args))))
+                      self.q.put(("status", ("connecting", "Ожидание устройства (BROM)…")))
+                      flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
+                      self.proc = subprocess.Popen(
+                          args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1,
+                          cwd=os.path.dirname(os.path.abspath(binary)) or None,
+                          creationflags=flags)
+                      threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+                  except Exception as e:
+                      self.q.put(("log", ("err", "Ошибка запуска: %s" % e)))
+                      self.q.put(("status", ("error", "Ошибка запуска")))
+
+              def _reader(self, proc):
+                  try:
+                      for line in iter(proc.stdout.readline, ""):
+                          self.q.put(("line", line.rstrip("\r\n")))
+                  except Exception:
+                      pass
+                  try:
+                      code = proc.wait()
+                  except Exception:
+                      code = -1
+                  self.q.put(("exit", code))
+
+              def send_line(self, text):
+                  if not self.proc or self.proc.poll() is not None:
+                      self.log("warn", "Нет активной сессии. Нажмите «Подключить FDL1+FDL2».")
+                      return
+                  try:
+                      self.proc.stdin.write(text + "\n")
+                      self.proc.stdin.flush()
+                      self.log("cmd", "> " + text)
+                  except Exception as e:
+                      self.log("err", "Ошибка stdin: %s" % e)
+
+              # ---------- быстрые команды ----------
+              def cmd_connect(self):
+                  if self.proc and self.proc.poll() is None:
+                      self.log("warn", "Сессия уже активна.")
+                      return
+                  b = self.bin_var.get(); f1 = self.f1_var.get(); f2 = self.f2_var.get()
+                  for p, name in ((b, "spd_dump"), (f1, "FDL1"), (f2, "FDL2")):
+                      if not p or not os.path.isfile(p):
+                          self.log("err", "Не выбран файл: " + name)
+                          messagebox.showwarning("SPD Studio", "Выберите файл: " + name)
+                          return
+                  self.set_status("connecting", "Подготовка…")
+                  threading.Thread(target=self._connect_worker, args=(b, f1, f2), daemon=True).start()
+
+              def cmd_partlist(self):
+                  self.send_line("part_list")
+
+              def cmd_write(self):
+                  img = self.img_var.get()
+                  if not os.path.isfile(img):
+                      messagebox.showwarning("SPD Studio", "Выберите образ .img/.bin для прошивки.")
+                      return
+                  part = self.part_var.get().strip()
+                  if part:
+                      self.send_line('w %s "%s"' % (part, img))
+
+              def cmd_read(self):
+                  part = self.part_var.get().strip()
+                  if not part:
+                      return
+                  out = filedialog.asksaveasfilename(
+                      title="Сохранить дамп раздела", defaultextension=".img",
+                      initialfile=part + "_dump.img",
+                      filetypes=[("IMG", "*.img"), ("BIN", "*.bin"), ("Все файлы", "*")])
+                  if out:
+                      self.send_line('r %s "%s"' % (part, out))
+
+              def cmd_erase(self):
+                  part = self.part_var.get().strip()
+                  if not part:
+                      return
+                  if messagebox.askyesno("Стереть раздел?",
+                                         "Раздел «%s» будет стёрт безвозвратно. Продолжить?" % part):
+                      self.send_line("e " + part)
+
+              def cmd_reset(self):
+                  self.send_line("reset")
+
+              def cmd_stop(self):
+                  p = self.proc
+                  if p and p.poll() is None:
+                      try:
+                          p.terminate()
+                          try:
+                              p.wait(timeout=2)
+                          except subprocess.TimeoutExpired:
+                              p.kill()
+                      except Exception:
+                          pass
+                      self.log("warn", "Сессия остановлена пользователем.")
+                  else:
+                      self.log("dim", "Активной сессии нет.")
+                  self.proc = None
+                  self.set_status("idle", "Отключено")
+
+              def cmd_prep(self):
+                  if not IS_MAC:
+                      self.log("dim", "Подготовка kext актуальна только для macOS.")
+                      return
+                  b = self.bin_var.get()
+                  threading.Thread(target=self._mac_prepare,
+                                   args=(b if os.path.isfile(b) else None,),
+                                   daemon=True).start()
+
+              # ---------- терминал ----------
+              def _entry_send(self, _=None):
+                  text = self.entry.get().strip()
+                  if not text:
+                      return
+                  self.entry.delete(0, "end")
+                  self.hist.append(text)
+                  self.hi = len(self.hist)
+                  self.send_line(text)
+
+              def _hist_up(self, _):
+                  if self.hist and self.hi > 0:
+                      self.hi -= 1
+                      self.entry.delete(0, "end")
+                      self.entry.insert(0, self.hist[self.hi])
+                  return "break"
+
+              def _hist_down(self, _):
+                  if self.hist and self.hi < len(self.hist) - 1:
+                      self.hi += 1
+                      self.entry.delete(0, "end")
+                      self.entry.insert(0, self.hist[self.hi])
+                  else:
+                      self.hi = len(self.hist)
+                      self.entry.delete(0, "end")
+                  return "break"
+
+              # ---------- конфиг ----------
+              def _load_cfg(self):
+                  cand = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "spd_dump.exe" if IS_WIN else "spd_dump")
+                  if os.path.isfile(cand):
+                      self.bin_var.set(cand)
+                  try:
+                      with open(CFG_PATH, "r", encoding="utf-8") as f:
+                          cfg = json.load(f)
+                      for key, var in (("bin", self.bin_var), ("fdl1", self.f1_var),
+                                       ("fdl2", self.f2_var), ("img", self.img_var),
+                                       ("part", self.part_var)):
+                          if cfg.get(key):
+                              var.set(cfg[key])
+                      self.auto_prep.set(bool(cfg.get("auto_prep", True)))
+                  except Exception:
+                      pass
+
+              def _save_cfg(self):
+                  try:
+                      with open(CFG_PATH, "w", encoding="utf-8") as f:
+                          json.dump({"bin": self.bin_var.get(), "fdl1": self.f1_var.get(),
+                                     "fdl2": self.f2_var.get(), "img": self.img_var.get(),
+                                     "part": self.part_var.get(),
+                                     "auto_prep": bool(self.auto_prep.get())},
+                                    f, ensure_ascii=False, indent=2)
+                  except Exception:
+                      pass
+
+              def _on_close(self):
+                  self._save_cfg()
+                  p = self.proc
+                  if p and p.poll() is None:
+                      try:
+                          p.terminate()
+                      except Exception:
+                          pass
+                  self.root.destroy()
+
+
+          def main():
+              root = tk.Tk()
+              App(root)
+              root.mainloop()
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          chmod +x gui/spd_studio.py
+          python3 -m py_compile gui/spd_studio.py
+          echo "OK: spd_studio.py сгенерирован и синтаксически валиден"
+
+      - name: Upload GUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spd-studio-gui
+          path: gui/
+          retention-days: 30
+
+  # ==========================================================================
+  # 2) ОСНОВНАЯ СБОРКА: Intel macOS x86_64 (статический libusb + spd_dump)
+  #    macos-latest сейчас может быть arm64-раннером — поэтому кросс-компиляция
+  #    через -arch x86_64 + --host=x86_64-apple-darwin (SDK универсальный).
+  # ==========================================================================
+  macos-x86_64:
+    name: macOS x86_64 (Intel, static)
+    needs: gui
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - name: 1. Build Static Intel libusb
+      - name: Download GUI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spd-studio-gui
+          path: gui
+
+      - name: Fetch libusb 1.0.27 + spreadtrum_flash sources
+        shell: bash
         run: |
-          mkdir -p work && cd work
-          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
-          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
-          tar -xjf libusb.tar.bz2
-          cd libusb-1.0.27
-          CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2" \
-          LDFLAGS="-arch x86_64 -mmacosx-version-min=10.15" \
-          ./configure --host=x86_64-apple-darwin --prefix="$(pwd)/../libusb_intel" --enable-static --disable-shared
-          make -j$(sysctl -n hw.ncpu)
+          set -euo pipefail
+          mkdir -p work dist package
+          curl -fL --retry 3 -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xf libusb.tar.bz2
+          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
+
+      - name: Build static libusb (x86_64, min macOS 10.15)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd "libusb-${LIBUSB_VERSION}"
+          BUILD_TRIPLE="x86_64-apple-darwin"
+          if [ "$(uname -m)" = "arm64" ]; then BUILD_TRIPLE="aarch64-apple-darwin"; fi
+          export MACOSX_DEPLOYMENT_TARGET=10.15
+          ./configure \
+            --prefix="$PREFIX" \
+            --build="$BUILD_TRIPLE" \
+            --host=x86_64-apple-darwin \
+            --enable-static --disable-shared \
+            CC=clang \
+            CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2" \
+            LDFLAGS="-arch x86_64 -mmacosx-version-min=10.15"
+          make -j"$(sysctl -n hw.ncpu)"
           make install
+          test -f "$PREFIX/lib/libusb-1.0.a"
+          echo "OK: статический libusb собран под x86_64"
 
-      - name: 2. Patch & Compile spd_dump (macOS x86_64)
+      - name: Patch spreadtrum_flash (remove __APPLE__ guard + auto-detach kext)
+        shell: bash
         run: |
-          cd work
-          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
-          curl -sL "$ZIP_URL" -o spd_dump.zip
-          unzip -q spd_dump.zip
-          cd spreadtrum_flash-main
+          set -euo pipefail
+          python3 - << 'EOF'
+          import re, pathlib
+          root = pathlib.Path("work/spreadtrum_flash")
+          claim = re.compile(
+              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
+          for p in sorted(root.glob("*.c")):
+              s = p.read_text()
+              orig = s
+              s = s.replace("#ifndef __APPLE__", "#if 1")
+              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
+              def repl(m):
+                  ind, line, handle, itf = m.groups()
+                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
+                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
+                  return ins + line
+              s = claim.sub(repl, s)
+              if s != orig:
+                  p.write_text(s)
+                  print("patched:", p.name)
+          print("OK: блокировка __APPLE__ снята, auto-detach добавлен перед claim_interface")
+          EOF
 
-          python3 -c '
-          import glob, re
-          for fname in glob.glob("*.c") + glob.glob("*.h"):
-              with open(fname, "r", encoding="utf-8", errors="ignore") as f:
-                  code = f.read()
-              code = code.replace("#ifndef __APPLE__", "#if 1")
-              code = code.replace("#if !defined(__APPLE__)", "#if 1")
-              code = re.sub(
-                  r"(libusb_claim_interface\s*\(\s*([^,]+)\s*,)",
-                  r"libusb_set_auto_detach_kernel_driver(\2, 1); \1",
-                  code
-              )
-              with open(fname, "w", encoding="utf-8") as f:
-                  f.write(code)
-          '
+      - name: Compile spd_dump (clang, static libusb, system frameworks only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd work/spreadtrum_flash
+          SRCS="spd_dump.c"
+          for f in common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
+          fi
+          echo "Исходники: $SRCS"
+          clang -arch x86_64 -mmacosx-version-min=10.15 -O2 -Wall \
+            -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS \
+            "$PREFIX/lib/libusb-1.0.a" \
+            -framework IOKit -framework CoreFoundation -framework Security -lobjc
+          file spd_dump
+          file spd_dump | grep -q "x86_64"
+          otool -L spd_dump
+          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
+            echo "::error::Найдены внешние dylib-зависимости — сборка не портативная"
+            exit 1
+          fi
+          codesign --force --sign - spd_dump
+          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
+          echo "OK: spd_dump x86_64 собран без внешних .dylib"
 
-          INC_DIR="$(pwd)/../libusb_intel/include/libusb-1.0"
-          LIB_FILE="$(pwd)/../libusb_intel/lib/libusb-1.0.a"
-          clang -arch x86_64 -mmacosx-version-min=10.15 -O2 -I"$INC_DIR" *.c "$LIB_FILE" \
-            -framework IOKit -framework CoreFoundation -framework Security -o spd_dump-macos-intel
-          file spd_dump-macos-intel
+      - name: Package (spd_dump + spd_studio.py + README + launcher)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/spd_dump package/spd_dump
+          cp gui/spd_studio.py package/spd_studio.py
+          cat > package/start_studio.command << 'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          xattr -cr spd_dump 2>/dev/null || true
+          chmod +x spd_dump 2>/dev/null || true
+          exec python3 spd_studio.py
+          EOF
+          chmod +x package/start_studio.command
+          cat > package/README.txt << 'EOF'
+          SPD Studio • macOS x86_64 (Intel, macOS 10.15+)
+          ================================================
+          Состав:
+            spd_dump        — портативный бинарник (статический libusb,
+                              только системные фреймворки IOKit/CoreFoundation/Security)
+            spd_studio.py   — неоновый GUI (Python 3 + tkinter, без сторонних библиотек)
+            start_studio.command — двойной клик для запуска GUI
 
-      - name: 3. Upload Intel macOS Binary
+          Запуск GUI:
+            python3 spd_studio.py
+          (или двойной клик по start_studio.command)
+
+          Перед первым запуском GUI сам:
+            • снимает карантин (xattr -cr) и ставит chmod +x
+            • выгружает конфликтующие USB-kext (usbserial/ch34/cp210/ftdi/cdc)
+              через kextstat/kextunload с запросом прав администратора (osascript)
+          Часть системных kext может не выгрузиться из-за SIP — это нормально,
+          результат честно пишется в терминал GUI.
+
+         Addresses: FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          Устройство нужно перевести в BROM-режим (обычно: выключить, зажать
+          обе кнопки громкости и подключить USB).
+          EOF
+
+      - name: Upload artifact (macOS x86_64)
         uses: actions/upload-artifact@v4
         with:
-          name: spd_dump_macOS_Intel_x86_64
-          path: work/spreadtrum_flash-main/spd_dump-macos-intel
+          name: spd-studio-macos-x86_64
+          path: package/
+          retention-days: 30
 
-  # 2. macOS Apple Silicon (arm64 M1/M2/M3/M4)
-  build_macos_arm64:
-    if: ${{ github.event.inputs.target_os == 'macos-arm64' || github.event.inputs.target_os == 'all' }}
-    name: Compile spd_dump for Apple Silicon macOS (arm64)
+  # ==========================================================================
+  # 3) ОПЦИЯ: Apple Silicon (arm64, macOS 11+)
+  # ==========================================================================
+  macos-arm64:
+    name: macOS arm64 (Apple Silicon)
+    needs: gui
+    if: ${{ inputs.apple_silicon }}
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - name: 1. Build Static ARM64 libusb
+      - name: Download GUI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spd-studio-gui
+          path: gui
+
+      - name: Fetch sources
+        shell: bash
         run: |
-          mkdir -p work && cd work
-          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
-          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
-          tar -xjf libusb.tar.bz2
-          cd libusb-1.0.27
-          CFLAGS="-arch arm64 -mmacosx-version-min=11.0 -O2" \
-          LDFLAGS="-arch arm64 -mmacosx-version-min=11.0" \
-          ./configure --host=aarch64-apple-darwin --prefix="$(pwd)/../libusb_arm64" --enable-static --disable-shared
-          make -j$(sysctl -n hw.ncpu)
+          set -euo pipefail
+          mkdir -p work dist package
+          curl -fL --retry 3 -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xf libusb.tar.bz2
+          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
+
+      - name: Build static libusb (arm64, min macOS 11.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd "libusb-${LIBUSB_VERSION}"
+          BUILD_TRIPLE="x86_64-apple-darwin"
+          if [ "$(uname -m)" = "arm64" ]; then BUILD_TRIPLE="aarch64-apple-darwin"; fi
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          ./configure \
+            --prefix="$PREFIX" \
+            --build="$BUILD_TRIPLE" \
+            --host=aarch64-apple-darwin \
+            --enable-static --disable-shared \
+            CC=clang \
+            CFLAGS="-arch arm64 -mmacosx-version-min=11.0 -O2" \
+            LDFLAGS="-arch arm64 -mmacosx-version-min=11.0"
+          make -j"$(sysctl -n hw.ncpu)"
           make install
+          test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: 2. Patch & Compile spd_dump (macOS arm64)
+      - name: Patch spreadtrum_flash
+        shell: bash
         run: |
-          cd work
-          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
-          curl -sL "$ZIP_URL" -o spd_dump.zip
-          unzip -q spd_dump.zip
-          cd spreadtrum_flash-main
+          set -euo pipefail
+          python3 - << 'EOF'
+          import re, pathlib
+          root = pathlib.Path("work/spreadtrum_flash")
+          claim = re.compile(
+              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
+          for p in sorted(root.glob("*.c")):
+              s = p.read_text()
+              orig = s
+              s = s.replace("#ifndef __APPLE__", "#if 1")
+              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
+              def repl(m):
+                  ind, line, handle, itf = m.groups()
+                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
+                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
+                  return ins + line
+              s = claim.sub(repl, s)
+              if s != orig:
+                  p.write_text(s)
+                  print("patched:", p.name)
+          EOF
 
-          python3 -c '
-          import glob, re
-          for fname in glob.glob("*.c") + glob.glob("*.h"):
-              with open(fname, "r", encoding="utf-8", errors="ignore") as f:
-                  code = f.read()
-              code = code.replace("#ifndef __APPLE__", "#if 1")
-              code = code.replace("#if !defined(__APPLE__)", "#if 1")
-              code = re.sub(
-                  r"(libusb_claim_interface\s*\(\s*([^,]+)\s*,)",
-                  r"libusb_set_auto_detach_kernel_driver(\2, 1); \1",
-                  code
-              )
-              with open(fname, "w", encoding="utf-8") as f:
-                  f.write(code)
-          '
+      - name: Compile spd_dump (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd work/spreadtrum_flash
+          SRCS="spd_dump.c"
+          for f in common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
+          fi
+          clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall \
+            -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS \
+            "$PREFIX/lib/libusb-1.0.a" \
+            -framework IOKit -framework CoreFoundation -framework Security -lobjc
+          file spd_dump | grep -q "arm64"
+          otool -L spd_dump
+          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
+            echo "::error::Найдены внешние dylib-зависимости"
+            exit 1
+          fi
+          codesign --force --sign - spd_dump
+          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
 
-          INC_DIR="$(pwd)/../libusb_arm64/include/libusb-1.0"
-          LIB_FILE="$(pwd)/../libusb_arm64/lib/libusb-1.0.a"
-          clang -arch arm64 -mmacosx-version-min=11.0 -O2 -I"$INC_DIR" *.c "$LIB_FILE" \
-            -framework IOKit -framework CoreFoundation -framework Security -o spd_dump-macos-arm64
-          file spd_dump-macos-arm64
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/spd_dump package/spd_dump
+          cp gui/spd_studio.py package/spd_studio.py
+          cat > package/start_studio.command << 'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          xattr -cr spd_dump 2>/dev/null || true
+          chmod +x spd_dump 2>/dev/null || true
+          exec python3 spd_studio.py
+          EOF
+          chmod +x package/start_studio.command
+          cat > package/README.txt << 'EOF'
+          SPD Studio • macOS arm64 (Apple Silicon, macOS 11+)
+          Запуск GUI: python3 spd_studio.py (или start_studio.command)
+          FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          GUI сам снимает карантин и выгружает конфликтующие kext (с паролем админа).
+          EOF
 
-      - name: 3. Upload Apple Silicon Binary
+      - name: Upload artifact (macOS arm64)
         uses: actions/upload-artifact@v4
         with:
-          name: spd_dump_macOS_AppleSilicon_arm64
-          path: work/spreadtrum_flash-main/spd_dump-macos-arm64
+          name: spd-studio-macos-arm64
+          path: package/
+          retention-days: 30
 
-  # 3. Linux (x86_64)
-  build_linux_x64:
-    if: ${{ github.event.inputs.target_os == 'linux-x64' || github.event.inputs.target_os == 'all' }}
-    name: Compile Portable spd_dump for Linux (x86_64)
-    runs-on: ubuntu-22.04
+  # ==========================================================================
+  # 4) ОПЦИЯ: Linux x86_64 (статический libusb, без udev-зависимости)
+  # ==========================================================================
+  linux:
+    name: Linux x86_64
+    needs: gui
+    if: ${{ inputs.linux }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: 1. Build Static Linux libusb
+      - name: Download GUI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spd-studio-gui
+          path: gui
+
+      - name: Install toolchain
+        shell: bash
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential libudev-dev
-          mkdir -p work && cd work
-          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
-          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
-          tar -xjf libusb.tar.bz2
-          cd libusb-1.0.27
-          CFLAGS="-O2" ./configure --prefix="$(pwd)/../libusb_linux" --enable-static --disable-shared --disable-udev
-          make -j$(nproc)
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config python3
+
+      - name: Fetch sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work dist package
+          curl -fL --retry 3 -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xf libusb.tar.bz2
+          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
+
+      - name: Build static libusb (Linux, --disable-udev)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd "libusb-${LIBUSB_VERSION}"
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-udev \
+            CC=gcc CFLAGS="-O2"
+          make -j"$(nproc)"
           make install
+          test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: 2. Compile Portable spd_dump (Linux x86_64)
+      - name: Patch spreadtrum_flash
+        shell: bash
         run: |
-          cd work
-          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
-          curl -sL "$ZIP_URL" -o spd_dump.zip
-          unzip -q spd_dump.zip
-          cd spreadtrum_flash-main
+          set -euo pipefail
+          python3 - << 'EOF'
+          import re, pathlib
+          root = pathlib.Path("work/spreadtrum_flash")
+          claim = re.compile(
+              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
+          for p in sorted(root.glob("*.c")):
+              s = p.read_text()
+              orig = s
+              s = s.replace("#ifndef __APPLE__", "#if 1")
+              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
+              def repl(m):
+                  ind, line, handle, itf = m.groups()
+                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
+                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
+                  return ins + line
+              s = claim.sub(repl, s)
+              if s != orig:
+                  p.write_text(s)
+                  print("patched:", p.name)
+          EOF
 
-          INC_DIR="$(pwd)/../libusb_linux/include/libusb-1.0"
-          LIB_FILE="$(pwd)/../libusb_linux/lib/libusb-1.0.a"
-          gcc -O2 -I"$INC_DIR" *.c "$LIB_FILE" -lpthread -o spd_dump-linux-x86_64
-          strip spd_dump-linux-x86_64
-          file spd_dump-linux-x86_64
+      - name: Compile spd_dump (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd work/spreadtrum_flash
+          SRCS="spd_dump.c"
+          for f in common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
+          fi
+          gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS \
+            "$PREFIX/lib/libusb-1.0.a" \
+            -lpthread -lrt
+          file spd_dump
+          ldd spd_dump || true
+          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
 
-      - name: 3. Upload Linux Binary
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/spd_dump package/spd_dump
+          cp gui/spd_studio.py package/spd_studio.py
+          chmod +x package/spd_dump
+          cat > package/README.txt << 'EOF'
+          SPD Studio • Linux x86_64
+          Запуск GUI: python3 spd_studio.py (нужен python3-tk)
+          libusb влинкован статически (без libudev). libc — системная.
+          Для доступа к USB без root добавьте udev-правило для вашего устройства.
+          FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          EOF
+
+      - name: Upload artifact (Linux)
         uses: actions/upload-artifact@v4
         with:
-          name: spd_dump_Linux_x86_64
-          path: work/spreadtrum_flash-main/spd_dump-linux-x86_64
+          name: spd-studio-linux-x86_64
+          path: package/
+          retention-days: 30
 
-  # 4. Windows (x64 .exe)
-  build_windows_x64:
-    if: ${{ github.event.inputs.target_os == 'windows-x64' || github.event.inputs.target_os == 'all' }}
-    name: Compile Standalone spd_dump for Windows (x64 .exe)
-    runs-on: ubuntu-22.04
+  # ==========================================================================
+  # 5) ОПЦИЯ: Windows x86_64 (MSYS2 / MinGW64, статический libusb)
+  # ==========================================================================
+  windows:
+    name: Windows x86_64 (MinGW)
+    needs: gui
+    if: ${{ inputs.windows }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
-      - name: 1. Build Static Windows libusb via MinGW
+      - name: Download GUI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: spd-studio-gui
+          path: gui
+
+      - name: Setup MSYS2 (MinGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-pkg-config
+            make
+            git
+            curl
+            tar
+
+      - name: Fetch sources
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64
-          mkdir -p work && cd work
-          LIBUSB_URL=$(printf "https://%s/%s/%s/releases/download/v1.0.27/libusb-1.0.27.tar.bz2" "github.com" "libusb" "libusb")
-          curl -sL "$LIBUSB_URL" -o libusb.tar.bz2
-          tar -xjf libusb.tar.bz2
-          cd libusb-1.0.27
-          CFLAGS="-O2" ./configure --host=x86_64-w64-mingw32 --prefix="$(pwd)/../libusb_win64" --enable-static --disable-shared
-          make -j$(nproc)
+          set -euo pipefail
+          mkdir -p work dist package
+          curl -fL --retry 3 -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xf libusb.tar.bz2
+          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
+
+      - name: Build static libusb (MinGW64)
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd "libusb-${LIBUSB_VERSION}"
+          ./configure --prefix="$PREFIX" --host=x86_64-w64-mingw32 \
+            --enable-static --disable-shared CC=gcc CFLAGS="-O2"
+          make -j"$(nproc)"
           make install
+          test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: 2. Compile Standalone spd_dump.exe (Windows x64)
+      - name: Patch spreadtrum_flash
+        shell: bash
         run: |
-          cd work
-          ZIP_URL=$(printf "https://%s/%s/%s/archive/refs/heads/main.zip" "github.com" "ilyakurdyukov" "spreadtrum_flash")
-          curl -sL "$ZIP_URL" -o spd_dump.zip
-          unzip -q spd_dump.zip
-          cd spreadtrum_flash-main
+          set -euo pipefail
+          python - << 'EOF'
+          import re, pathlib
+          root = pathlib.Path("work/spreadtrum_flash")
+          claim = re.compile(
+              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
+          for p in sorted(root.glob("*.c")):
+              s = p.read_text()
+              orig = s
+              s = s.replace("#ifndef __APPLE__", "#if 1")
+              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
+              def repl(m):
+                  ind, line, handle, itf = m.groups()
+                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
+                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
+                  return ins + line
+              s = claim.sub(repl, s)
+              if s != orig:
+                  p.write_text(s)
+                  print("patched:", p.name)
+          EOF
 
-          INC_DIR="$(pwd)/../libusb_win64/include/libusb-1.0"
-          LIB_FILE="$(pwd)/../libusb_win64/lib/libusb-1.0.a"
-          x86_64-w64-mingw32-gcc -O2 -static -I"$INC_DIR" *.c "$LIB_FILE" -lsetupapi -lwinusb -lole32 -o spd_dump-windows-x64.exe
-          x86_64-w64-mingw32-strip spd_dump-windows-x64.exe
-          file spd_dump-windows-x64.exe
+      - name: Compile spd_dump.exe (static)
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd work/spreadtrum_flash
+          SRCS="spd_dump.c"
+          for f in common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
+          fi
+          gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump.exe $SRCS \
+            "$PREFIX/lib/libusb-1.0.a" \
+            -lsetupapi -lole32 -ladvapi32 -lcfgmgr32 -luuid \
+            -static -static-libgcc
+          file spd_dump.exe
+          cp spd_dump.exe "$GITHUB_WORKSPACE/dist/spd_dump.exe"
 
-      - name: 3. Upload Windows Binary
+      - name: Package
+        run: |
+          set -euo pipefail
+          cp dist/spd_dump.exe package/spd_dump.exe
+          cp gui/spd_studio.py package/spd_studio.py
+          cat > package/README.txt << 'EOF'
+          SPD Studio • Windows x86_64
+          Запуск GUI: python spd_studio.py (Python 3 с tkinter из python.org)
+          spd_dump.exe статический (MinGW runtime влинкован).
+          Для BROM-режима установите WinUSB-драйвер на устройство (например, Zadig).
+          FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          EOF
+
+      - name: Upload artifact (Windows)
         uses: actions/upload-artifact@v4
         with:
-          name: spd_dump_Windows_x64
-          path: work/spreadtrum_flash-main/spd_dump-windows-x64.exe
+          name: spd-studio-windows-x86_64
+          path: package/
+          retention-days: 30
