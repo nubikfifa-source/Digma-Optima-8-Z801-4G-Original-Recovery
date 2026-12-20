@@ -1,5 +1,4 @@
-
-name: Build SPD Studio
+name: SPD STUDIO
 
 on:
   workflow_dispatch:
