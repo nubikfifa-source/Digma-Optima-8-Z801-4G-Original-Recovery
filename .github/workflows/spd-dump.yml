@@ -1944,7 +1944,6 @@ jobs:
           grep -n '^APP_VERSION' src/spd_cyber_studio.py
           grep -n '^REPO_SLUG' src/spd_cyber_studio.py
           wc -l src/spd_cyber_studio.py
-          echo "OK: source generated and syntax-validated"
 
       - name: Upload source artifact
         uses: actions/upload-artifact@v4
@@ -1980,8 +1979,12 @@ jobs:
       - name: Ensure Rosetta
         shell: bash
         run: |
-          softwareupdate --install-rosetta --agree-to-license || true
-          arch -x86_64 /usr/bin/true || echo "::warning::Rosetta may be unavailable"
+          set -euo pipefail
+          if [ "$(uname -m)" = "arm64" ]; then
+            sudo softwareupdate --install-rosetta --agree-to-license || true
+          fi
+          arch -x86_64 /usr/bin/true
+          echo "Rosetta OK"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -1993,8 +1996,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
-          python -c "import platform;assert platform.machine()=='x86_64','Нужен x64 Python (Rosetta). Переведите джобу на macos-13.'"
+          PY="$pythonLocation/bin/python"
+          test -x "$PY"
+          file "$PY"
+          arch -"$ARCH" "$PY" -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
+          arch -"$ARCH" "$PY" -c "import platform;assert platform.machine()=='$ARCH','Python arch mismatch: expected $ARCH'"
 
       - name: Fetch sources and build static libusb
         shell: bash
@@ -2022,7 +2028,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          arch -"$ARCH" "$pythonLocation/bin/python" - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
@@ -2077,9 +2083,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
-          python -m PyInstaller --version
+          PY="$pythonLocation/bin/python"
+          arch -"$ARCH" "$PY" -m pip install --upgrade pip
+          arch -"$ARCH" "$PY" -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          arch -"$ARCH" "$PY" -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2132,14 +2139,14 @@ jobs:
               subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
-          python make_icon.py
+          arch -"$ARCH" "$pythonLocation/bin/python" make_icon.py
           ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          arch -"$ARCH" "$pythonLocation/bin/python" - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
           s = p.read_text(encoding="utf-8")
@@ -2147,13 +2154,13 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
-          python -m py_compile src/spd_cyber_studio.py
+          arch -"$ARCH" "$pythonLocation/bin/python" -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone app with PyInstaller
         shell: bash
         run: |
           set -euxo pipefail
-          python -m PyInstaller --noconfirm --clean --onefile --windowed \
+          arch -"$ARCH" "$pythonLocation/bin/python" -m PyInstaller --noconfirm --clean --onefile --windowed \
             --icon icon.icns --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
             --distpath dist --workpath build_tmp --specpath build_tmp \
@@ -2170,7 +2177,7 @@ jobs:
           elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
             BIN="dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio"
           fi
-          if [ -z "$BIN" ]; then echo "::error::PyInstaller не produced бинарник"; ls -laR dist; exit 1; fi
+          if [ -z "$BIN" ]; then echo "::error::PyInstaller не создал бинарник"; ls -laR dist; exit 1; fi
           file "$BIN"
           lipo -info "$BIN" || true
           file "$BIN" | grep -q "${ARCH}"
@@ -2230,9 +2237,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: logs-macos-intel
-          path: |
-            build_tmp/**/*
-            work/prefix/lib/*.a
+          path: build_tmp/**/*
           if-no-files-found: ignore
           retention-days: 7
 
@@ -2271,8 +2276,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
-          python -c "import platform;assert platform.machine()=='arm64','Нужен arm64 Python'"
+          PY="$pythonLocation/bin/python"
+          test -x "$PY"
+          file "$PY"
+          arch -"$ARCH" "$PY" -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
+          arch -"$ARCH" "$PY" -c "import platform;assert platform.machine()=='$ARCH','Python arch mismatch: expected $ARCH'"
 
       - name: Fetch sources and build static libusb
         shell: bash
@@ -2300,7 +2308,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          arch -"$ARCH" "$pythonLocation/bin/python" - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
@@ -2355,9 +2363,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
-          python -m PyInstaller --version
+          PY="$pythonLocation/bin/python"
+          arch -"$ARCH" "$PY" -m pip install --upgrade pip
+          arch -"$ARCH" "$PY" -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          arch -"$ARCH" "$PY" -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2410,14 +2419,14 @@ jobs:
               subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
-          python make_icon.py
+          arch -"$ARCH" "$pythonLocation/bin/python" make_icon.py
           ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          arch -"$ARCH" "$pythonLocation/bin/python" - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
           s = p.read_text(encoding="utf-8")
@@ -2425,13 +2434,13 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
-          python -m py_compile src/spd_cyber_studio.py
+          arch -"$ARCH" "$pythonLocation/bin/python" -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone app with PyInstaller
         shell: bash
         run: |
           set -euxo pipefail
-          python -m PyInstaller --noconfirm --clean --onefile --windowed \
+          arch -"$ARCH" "$pythonLocation/bin/python" -m PyInstaller --noconfirm --clean --onefile --windowed \
             --icon icon.icns --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
             --distpath dist --workpath build_tmp --specpath build_tmp \
@@ -2448,7 +2457,7 @@ jobs:
           elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
             BIN="dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio"
           fi
-          if [ -z "$BIN" ]; then echo "::error::PyInstaller не produced бинарник"; ls -laR dist; exit 1; fi
+          if [ -z "$BIN" ]; then echo "::error::PyInstaller не создал бинарник"; ls -laR dist; exit 1; fi
           file "$BIN"
           lipo -info "$BIN" || true
           file "$BIN" | grep -q "${ARCH}"
