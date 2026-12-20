@@ -14,7 +14,7 @@ on:
           - linux-x64
           - windows-x64
       publish_release:
-        description: "Опубликовать релиз (принудительно собирает все 4 платформы)"
+        description: "Опубликовать релиз (принудительно собирает все 4 платформы по очереди)"
         type: boolean
         default: false
   push:
@@ -24,13 +24,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: spd-release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   LIBUSB_VERSION: "1.0.27"
   PYTHON_VERSION: "3.11"
+  PYINSTALLER_VERSION: "6.11.1"
+  PILLOW_VERSION: "11.0.0"
 
 jobs:
   version_job:
-    name: Resolve APP_VERSION
+    name: "00 · Resolve APP_VERSION"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -99,15 +105,16 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "plain=${PLAIN}" >> "$GITHUB_OUTPUT"
           echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "APP_VERSION=${VERSION} PLAIN=${PLAIN} PUBLISH=${PUBLISH}"
+          echo "### APP_VERSION=${VERSION} · publish=${PUBLISH}" >> "$GITHUB_STEP_SUMMARY"
 
   prepare:
-    name: Generate spd_cyber_studio.py
+    name: "01 · Generate GUI source"
     needs: version_job
+    if: always() && !cancelled() && needs.version_job.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Generate cyberpunk GUI source
+      - name: Generate spd_cyber_studio.py
         shell: bash
         env:
           APP_VERSION: ${{ needs.version_job.outputs.version }}
@@ -529,10 +536,9 @@ jobs:
                   self.autounload_var = tk.BooleanVar(value=bool(c["auto_unload"]))
                   self.autosave_var = tk.BooleanVar(value=bool(c["autosave_paths"]))
                   self.confirm_var = tk.BooleanVar(value=bool(c["confirm"]))
-                  here = APP_DIR
                   if not os.path.isfile(self.bin_var.get()):
                       for name in ("spd_dump", "spd_dump.exe"):
-                          cand = os.path.join(here, name)
+                          cand = os.path.join(APP_DIR, name)
                           if os.path.isfile(cand):
                               self.bin_var.set(cand)
                               break
@@ -705,11 +711,6 @@ jobs:
 
               def _show_tab(self, key):
                   self.tab = key
-                  C = self.C
-                  for k, b in self.tab_btns.items():
-                      if k == key:
-                          b.configure(bg=C["bg"])
-                          b._draw()
                   for w in self.page.winfo_children():
                       w.destroy()
                   if key == "flash":
@@ -1940,7 +1941,10 @@ jobs:
           print("injected:", os.environ["APP_VERSION"], os.environ["GITHUB_REPOSITORY"])
           INJECT
           python3 -m py_compile src/spd_cyber_studio.py
-          echo "OK: spd_cyber_studio.py generated and validated"
+          grep -n '^APP_VERSION' src/spd_cyber_studio.py
+          grep -n '^REPO_SLUG' src/spd_cyber_studio.py
+          wc -l src/spd_cyber_studio.py
+          echo "OK: source generated and syntax-validated"
 
       - name: Upload source artifact
         uses: actions/upload-artifact@v4
@@ -1950,13 +1954,14 @@ jobs:
           retention-days: 7
 
   build_macos_intel:
-    name: Build macOS Intel
+    name: "02 · Build macOS Intel"
     needs: [version_job, prepare]
     if: >-
-      github.event_name == 'push' ||
-      inputs.publish_release == true ||
-      inputs.target_os == 'all' ||
-      inputs.target_os == 'macos-intel'
+      always() && !cancelled() &&
+      needs.version_job.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      (github.event_name == 'push' || inputs.publish_release == true ||
+       inputs.target_os == 'all' || inputs.target_os == 'macos-intel')
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -1964,6 +1969,7 @@ jobs:
       TARGET_LABEL: macOS-Intel
       ARCH: x86_64
       MIN_MACOS: "10.15"
+      PY_ARCH: x64
     steps:
       - name: Download GUI source
         uses: actions/download-artifact@v4
@@ -1971,20 +1977,29 @@ jobs:
           name: studio-source
           path: src
 
-      - name: Ensure Rosetta for x64 Python
+      - name: Ensure Rosetta
         shell: bash
-        run: softwareupdate --install-rosetta --agree-to-license || true
+        run: |
+          softwareupdate --install-rosetta --agree-to-license || true
+          arch -x86_64 /usr/bin/true || echo "::warning::Rosetta may be unavailable"
 
-      - name: Setup x64 Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          architecture: x64
+          architecture: ${{ env.PY_ARCH }}
 
-      - name: Fetch and build static libusb
+      - name: Verify Python architecture
         shell: bash
         run: |
           set -euo pipefail
+          python -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
+          python -c "import platform;assert platform.machine()=='x86_64','Нужен x64 Python (Rosetta). Переведите джобу на macos-13.'"
+
+      - name: Fetch sources and build static libusb
+        shell: bash
+        run: |
+          set -euxo pipefail
           mkdir -p work dist package
           curl -fL --retry 3 -o libusb.tar.bz2 \
             "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
@@ -2003,16 +2018,17 @@ jobs:
           make install
           test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: Patch and compile spd_dump
+      - name: Patch spreadtrum_flash sources
         shell: bash
         run: |
           set -euo pipefail
-          python3 - << 'PY'
+          python - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
           for p in sorted(root.glob("*.c")):
-              s = p.read_text(); orig = s
+              s = p.read_text(encoding="utf-8", errors="replace")
+              orig = s
               s = s.replace("#ifndef __APPLE__", "#if 1")
               s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
               def repl(m):
@@ -2021,19 +2037,40 @@ jobs:
                           + ind + "libusb_detach_kernel_driver(" + h + ", " + itf.strip() + ");\n" + line)
               s = claim.sub(repl, s)
               if s != orig:
-                  p.write_text(s); print("patched:", p.name)
+                  p.write_text(s, encoding="utf-8")
+                  print("patched:", p.name)
           PY
+
+      - name: Compile spd_dump
+        shell: bash
+        run: |
+          set -euxo pipefail
           PREFIX="$PWD/work/prefix"
           cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
-          if [ ! -f io.c ]; then SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"; fi
+          ls -la
+          SRCS=""
+          for f in spd_dump.c common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ' || true)"
+          fi
+          SRCS="$(printf '%s' "$SRCS" | tr -s ' ')"
+          echo "SRCS=[$SRCS]"
+          if [ -z "$SRCS" ]; then echo "::error::Исходники не найдены"; exit 1; fi
           clang -arch ${ARCH} -mmacosx-version-min=${MIN_MACOS} -O2 -Wall \
-            -I"$PREFIX/include/libusb-1.0" -o spd_dump $SRCS "$PREFIX/lib/libusb-1.0.a" \
+            -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS "$PREFIX/lib/libusb-1.0.a" \
             -framework IOKit -framework CoreFoundation -framework Security -lobjc
-          file spd_dump | grep -q "x86_64"
+          file spd_dump
+          file spd_dump | grep -q "${ARCH}"
           otool -L spd_dump
+          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
+            echo "::error::Найдены внешние dylib-зависимости"
+            exit 1
+          fi
           codesign --force --sign - spd_dump
+          mkdir -p "$GITHUB_WORKSPACE/dist"
           cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
 
       - name: Install PyInstaller and Pillow
@@ -2041,8 +2078,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow
-          python -c "import platform;print('python arch:', platform.machine())"
+          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          python -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2092,15 +2129,16 @@ jobs:
                        (1024, "icon_512x512@2x.png")]
               for size, name in pairs:
                   base.resize((size, size), Image.LANCZOS).save(os.path.join("icon.iconset", name))
-              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=False)
+              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
           python make_icon.py
-          ls -la icon.*
+          ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
         shell: bash
         run: |
+          set -euo pipefail
           python - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
@@ -2109,11 +2147,12 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
+          python -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone app with PyInstaller
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           python -m PyInstaller --noconfirm --clean --onefile --windowed \
             --icon icon.icns --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
@@ -2121,23 +2160,48 @@ jobs:
             src/spd_cyber_studio.py
           ls -la dist
 
-      - name: Package and zip
+      - name: Verify GUI architecture
         shell: bash
         run: |
           set -euo pipefail
+          BIN=""
+          if [ -f "dist/SPD_Cyber_Studio" ]; then
+            BIN="dist/SPD_Cyber_Studio"
+          elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
+            BIN="dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio"
+          fi
+          if [ -z "$BIN" ]; then echo "::error::PyInstaller не produced бинарник"; ls -laR dist; exit 1; fi
+          file "$BIN"
+          lipo -info "$BIN" || true
+          file "$BIN" | grep -q "${ARCH}"
+
+      - name: Package and zip
+        shell: bash
+        run: |
+          set -euxo pipefail
           NAME="SPD_Studio_${TARGET_LABEL}_${APP_VERSION}"
-          mkdir -p "package"
+          mkdir -p package
           cp dist/spd_dump package/spd_dump
-          cp -R "dist/SPD_Cyber_Studio.app" "package/SPD_Cyber_Studio.app"
-          cp dist/SPD_Cyber_Studio package/SPD_Cyber_Studio
+          if [ -d "dist/SPD_Cyber_Studio.app" ]; then
+            cp -R "dist/SPD_Cyber_Studio.app" "package/SPD_Cyber_Studio.app"
+          fi
+          if [ -f "dist/SPD_Cyber_Studio" ]; then
+            cp "dist/SPD_Cyber_Studio" "package/SPD_Cyber_Studio"
+          elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
+            cp "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" "package/SPD_Cyber_Studio"
+          fi
+          if [ ! -e package/SPD_Cyber_Studio.app ] && [ ! -f package/SPD_Cyber_Studio ]; then
+            echo "::error::GUI не найден в dist"; ls -laR dist; exit 1
+          fi
           cp src/spd_cyber_studio.py package/spd_cyber_studio.py
           cp icon.png package/icon.png
           cp icon.icns package/icon.icns
-          chmod +x package/spd_dump package/SPD_Cyber_Studio
+          chmod +x package/spd_dump
+          if [ -f package/SPD_Cyber_Studio ]; then chmod +x package/SPD_Cyber_Studio; fi
           cat > package/README.txt << 'TXT'
           SPD CYBER STUDIO · macOS Intel (x86_64, 10.15+)
           SPD_Cyber_Studio.app — автономное приложение, Python не нужен
-          SPD_Cyber_Studio     — тот же GUI в виде одиночного бинарника
+          SPD_Cyber_Studio     — одиночный бинарник GUI
           spd_dump             — консольный флешер (статический libusb)
           spd_cyber_studio.py  — исходник интерфейса
           Если macOS блокирует запуск: xattr -cr SPD_Cyber_Studio.app
@@ -2154,21 +2218,34 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$NAME" "${NAME}.zip"
           ls -la "${NAME}.zip"
 
-      - name: Upload release artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-intel
           path: SPD_Studio_macOS-Intel_*.zip
           retention-days: 14
 
+      - name: Dump logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-macos-intel
+          path: |
+            build_tmp/**/*
+            work/prefix/lib/*.a
+          if-no-files-found: ignore
+          retention-days: 7
+
   build_macos_arm64:
-    name: Build macOS ARM64
-    needs: [version_job, prepare]
+    name: "03 · Build macOS ARM64"
+    needs: [version_job, prepare, build_macos_intel]
     if: >-
-      github.event_name == 'push' ||
-      inputs.publish_release == true ||
-      inputs.target_os == 'all' ||
-      inputs.target_os == 'macos-arm64'
+      always() && !cancelled() &&
+      needs.version_job.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      (needs.build_macos_intel.result == 'success' || needs.build_macos_intel.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.publish_release == true ||
+       inputs.target_os == 'all' || inputs.target_os == 'macos-arm64')
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -2176,6 +2253,7 @@ jobs:
       TARGET_LABEL: macOS-ARM64
       ARCH: arm64
       MIN_MACOS: "11.0"
+      PY_ARCH: arm64
     steps:
       - name: Download GUI source
         uses: actions/download-artifact@v4
@@ -2183,16 +2261,23 @@ jobs:
           name: studio-source
           path: src
 
-      - name: Setup arm64 Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          architecture: arm64
+          architecture: ${{ env.PY_ARCH }}
 
-      - name: Fetch and build static libusb
+      - name: Verify Python architecture
         shell: bash
         run: |
           set -euo pipefail
+          python -c "import platform,sys;print('machine:',platform.machine());print(sys.version)"
+          python -c "import platform;assert platform.machine()=='arm64','Нужен arm64 Python'"
+
+      - name: Fetch sources and build static libusb
+        shell: bash
+        run: |
+          set -euxo pipefail
           mkdir -p work dist package
           curl -fL --retry 3 -o libusb.tar.bz2 \
             "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
@@ -2211,16 +2296,17 @@ jobs:
           make install
           test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: Patch and compile spd_dump
+      - name: Patch spreadtrum_flash sources
         shell: bash
         run: |
           set -euo pipefail
-          python3 - << 'PY'
+          python - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
           for p in sorted(root.glob("*.c")):
-              s = p.read_text(); orig = s
+              s = p.read_text(encoding="utf-8", errors="replace")
+              orig = s
               s = s.replace("#ifndef __APPLE__", "#if 1")
               s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
               def repl(m):
@@ -2229,19 +2315,40 @@ jobs:
                           + ind + "libusb_detach_kernel_driver(" + h + ", " + itf.strip() + ");\n" + line)
               s = claim.sub(repl, s)
               if s != orig:
-                  p.write_text(s); print("patched:", p.name)
+                  p.write_text(s, encoding="utf-8")
+                  print("patched:", p.name)
           PY
+
+      - name: Compile spd_dump
+        shell: bash
+        run: |
+          set -euxo pipefail
           PREFIX="$PWD/work/prefix"
           cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
-          if [ ! -f io.c ]; then SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"; fi
+          ls -la
+          SRCS=""
+          for f in spd_dump.c common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ' || true)"
+          fi
+          SRCS="$(printf '%s' "$SRCS" | tr -s ' ')"
+          echo "SRCS=[$SRCS]"
+          if [ -z "$SRCS" ]; then echo "::error::Исходники не найдены"; exit 1; fi
           clang -arch ${ARCH} -mmacosx-version-min=${MIN_MACOS} -O2 -Wall \
-            -I"$PREFIX/include/libusb-1.0" -o spd_dump $SRCS "$PREFIX/lib/libusb-1.0.a" \
+            -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS "$PREFIX/lib/libusb-1.0.a" \
             -framework IOKit -framework CoreFoundation -framework Security -lobjc
-          file spd_dump | grep -q "arm64"
+          file spd_dump
+          file spd_dump | grep -q "${ARCH}"
           otool -L spd_dump
+          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
+            echo "::error::Найдены внешние dylib-зависимости"
+            exit 1
+          fi
           codesign --force --sign - spd_dump
+          mkdir -p "$GITHUB_WORKSPACE/dist"
           cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
 
       - name: Install PyInstaller and Pillow
@@ -2249,8 +2356,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow
-          python -c "import platform;print('python arch:', platform.machine())"
+          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          python -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2300,15 +2407,16 @@ jobs:
                        (1024, "icon_512x512@2x.png")]
               for size, name in pairs:
                   base.resize((size, size), Image.LANCZOS).save(os.path.join("icon.iconset", name))
-              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=False)
+              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
           python make_icon.py
-          ls -la icon.*
+          ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
         shell: bash
         run: |
+          set -euo pipefail
           python - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
@@ -2317,11 +2425,12 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
+          python -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone app with PyInstaller
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           python -m PyInstaller --noconfirm --clean --onefile --windowed \
             --icon icon.icns --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
@@ -2329,19 +2438,44 @@ jobs:
             src/spd_cyber_studio.py
           ls -la dist
 
-      - name: Package and zip
+      - name: Verify GUI architecture
         shell: bash
         run: |
           set -euo pipefail
+          BIN=""
+          if [ -f "dist/SPD_Cyber_Studio" ]; then
+            BIN="dist/SPD_Cyber_Studio"
+          elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
+            BIN="dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio"
+          fi
+          if [ -z "$BIN" ]; then echo "::error::PyInstaller не produced бинарник"; ls -laR dist; exit 1; fi
+          file "$BIN"
+          lipo -info "$BIN" || true
+          file "$BIN" | grep -q "${ARCH}"
+
+      - name: Package and zip
+        shell: bash
+        run: |
+          set -euxo pipefail
           NAME="SPD_Studio_${TARGET_LABEL}_${APP_VERSION}"
           mkdir -p package
           cp dist/spd_dump package/spd_dump
-          cp -R "dist/SPD_Cyber_Studio.app" "package/SPD_Cyber_Studio.app"
-          cp dist/SPD_Cyber_Studio package/SPD_Cyber_Studio
+          if [ -d "dist/SPD_Cyber_Studio.app" ]; then
+            cp -R "dist/SPD_Cyber_Studio.app" "package/SPD_Cyber_Studio.app"
+          fi
+          if [ -f "dist/SPD_Cyber_Studio" ]; then
+            cp "dist/SPD_Cyber_Studio" "package/SPD_Cyber_Studio"
+          elif [ -f "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" ]; then
+            cp "dist/SPD_Cyber_Studio.app/Contents/MacOS/SPD_Cyber_Studio" "package/SPD_Cyber_Studio"
+          fi
+          if [ ! -e package/SPD_Cyber_Studio.app ] && [ ! -f package/SPD_Cyber_Studio ]; then
+            echo "::error::GUI не найден в dist"; ls -laR dist; exit 1
+          fi
           cp src/spd_cyber_studio.py package/spd_cyber_studio.py
           cp icon.png package/icon.png
           cp icon.icns package/icon.icns
-          chmod +x package/spd_dump package/SPD_Cyber_Studio
+          chmod +x package/spd_dump
+          if [ -f package/SPD_Cyber_Studio ]; then chmod +x package/SPD_Cyber_Studio; fi
           cat > package/README.txt << 'TXT'
           SPD CYBER STUDIO · macOS Apple Silicon (arm64, 11+)
           SPD_Cyber_Studio.app — автономное приложение, Python не нужен
@@ -2360,21 +2494,33 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$NAME" "${NAME}.zip"
           ls -la "${NAME}.zip"
 
-      - name: Upload release artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
           path: SPD_Studio_macOS-ARM64_*.zip
           retention-days: 14
 
+      - name: Dump logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-macos-arm64
+          path: build_tmp/**/*
+          if-no-files-found: ignore
+          retention-days: 7
+
   build_linux_x64:
-    name: Build Linux x64
-    needs: [version_job, prepare]
+    name: "04 · Build Linux x64"
+    needs: [version_job, prepare, build_macos_intel, build_macos_arm64]
     if: >-
-      github.event_name == 'push' ||
-      inputs.publish_release == true ||
-      inputs.target_os == 'all' ||
-      inputs.target_os == 'linux-x64'
+      always() && !cancelled() &&
+      needs.version_job.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      (needs.build_macos_intel.result == 'success' || needs.build_macos_intel.result == 'skipped') &&
+      (needs.build_macos_arm64.result == 'success' || needs.build_macos_arm64.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.publish_release == true ||
+       inputs.target_os == 'all' || inputs.target_os == 'linux-x64')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -2398,12 +2544,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config zip libusb-1.0-0-dev
+          sudo apt-get install -y build-essential pkg-config zip binutils
+          python -c "import tkinter;print('tkinter OK', tkinter.TkVersion)"
 
-      - name: Fetch and build static libusb
+      - name: Fetch sources and build static libusb
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           mkdir -p work dist package
           curl -fL --retry 3 -o libusb.tar.bz2 \
             "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
@@ -2417,16 +2564,17 @@ jobs:
           make install
           test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: Patch and compile spd_dump
+      - name: Patch spreadtrum_flash sources
         shell: bash
         run: |
           set -euo pipefail
-          python3 - << 'PY'
+          python - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
           for p in sorted(root.glob("*.c")):
-              s = p.read_text(); orig = s
+              s = p.read_text(encoding="utf-8", errors="replace")
+              orig = s
               s = s.replace("#ifndef __APPLE__", "#if 1")
               s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
               def repl(m):
@@ -2435,17 +2583,32 @@ jobs:
                           + ind + "libusb_detach_kernel_driver(" + h + ", " + itf.strip() + ");\n" + line)
               s = claim.sub(repl, s)
               if s != orig:
-                  p.write_text(s); print("patched:", p.name)
+                  p.write_text(s, encoding="utf-8")
+                  print("patched:", p.name)
           PY
+
+      - name: Compile spd_dump
+        shell: bash
+        run: |
+          set -euxo pipefail
           PREFIX="$PWD/work/prefix"
           cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
-          if [ ! -f io.c ]; then SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"; fi
+          ls -la
+          SRCS=""
+          for f in spd_dump.c common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ' || true)"
+          fi
+          SRCS="$(printf '%s' "$SRCS" | tr -s ' ')"
+          echo "SRCS=[$SRCS]"
+          if [ -z "$SRCS" ]; then echo "::error::Исходники не найдены"; exit 1; fi
           gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" -o spd_dump $SRCS \
             "$PREFIX/lib/libusb-1.0.a" -lpthread -lrt
           file spd_dump
           ldd spd_dump || true
+          mkdir -p "$GITHUB_WORKSPACE/dist"
           cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
 
       - name: Install PyInstaller and Pillow
@@ -2453,7 +2616,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow
+          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          python -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2503,15 +2667,16 @@ jobs:
                        (1024, "icon_512x512@2x.png")]
               for size, name in pairs:
                   base.resize((size, size), Image.LANCZOS).save(os.path.join("icon.iconset", name))
-              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=False)
+              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
           python make_icon.py
-          ls -la icon.*
+          ls -la icon.png icon.ico
 
       - name: Inject target label
         shell: bash
         run: |
+          set -euo pipefail
           python - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
@@ -2520,21 +2685,24 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
+          python -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone binary with PyInstaller
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           python -m PyInstaller --noconfirm --clean --onefile \
-            --icon icon.png --name SPD_Cyber_Studio \
+            --name SPD_Cyber_Studio \
             --distpath dist --workpath build_tmp --specpath build_tmp \
             src/spd_cyber_studio.py
           ls -la dist
+          test -f dist/SPD_Cyber_Studio
+          file dist/SPD_Cyber_Studio
 
       - name: Package and zip
         shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           NAME="SPD_Studio_${TARGET_LABEL}_${APP_VERSION}"
           mkdir -p package
           cp dist/spd_dump package/spd_dump
@@ -2560,21 +2728,34 @@ jobs:
           zip -ry "${NAME}.zip" "$NAME"
           ls -la "${NAME}.zip"
 
-      - name: Upload release artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
           path: SPD_Studio_Linux-x64_*.zip
           retention-days: 14
 
+      - name: Dump logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-linux-x64
+          path: build_tmp/**/*
+          if-no-files-found: ignore
+          retention-days: 7
+
   build_windows_x64:
-    name: Build Windows x64
-    needs: [version_job, prepare]
+    name: "05 · Build Windows x64"
+    needs: [version_job, prepare, build_macos_intel, build_macos_arm64, build_linux_x64]
     if: >-
-      github.event_name == 'push' ||
-      inputs.publish_release == true ||
-      inputs.target_os == 'all' ||
-      inputs.target_os == 'windows-x64'
+      always() && !cancelled() &&
+      needs.version_job.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      (needs.build_macos_intel.result == 'success' || needs.build_macos_intel.result == 'skipped') &&
+      (needs.build_macos_arm64.result == 'success' || needs.build_macos_arm64.result == 'skipped') &&
+      (needs.build_linux_x64.result == 'success' || needs.build_linux_x64.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.publish_release == true ||
+       inputs.target_os == 'all' || inputs.target_os == 'windows-x64')
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -2606,10 +2787,10 @@ jobs:
             curl
             tar
 
-      - name: Fetch and build static libusb
+      - name: Fetch sources and build static libusb
         shell: msys2 {0}
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           mkdir -p work dist package
           curl -fL --retry 3 -o libusb.tar.bz2 \
             "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
@@ -2623,7 +2804,7 @@ jobs:
           make install
           test -f "$PREFIX/lib/libusb-1.0.a"
 
-      - name: Patch sources
+      - name: Patch spreadtrum_flash sources
         shell: bash
         run: |
           set -euo pipefail
@@ -2632,7 +2813,8 @@ jobs:
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
           for p in sorted(root.glob("*.c")):
-              s = p.read_text(encoding="utf-8", errors="replace"); orig = s
+              s = p.read_text(encoding="utf-8", errors="replace")
+              orig = s
               s = s.replace("#ifndef __APPLE__", "#if 1")
               s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
               def repl(m):
@@ -2641,29 +2823,42 @@ jobs:
                           + ind + "libusb_detach_kernel_driver(" + h + ", " + itf.strip() + ");\n" + line)
               s = claim.sub(repl, s)
               if s != orig:
-                  p.write_text(s, encoding="utf-8"); print("patched:", p.name)
+                  p.write_text(s, encoding="utf-8")
+                  print("patched:", p.name)
           PY
 
       - name: Compile spd_dump.exe
         shell: msys2 {0}
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           PREFIX="$PWD/work/prefix"
+          OUT="$(cygpath -u "$GITHUB_WORKSPACE")/dist"
+          mkdir -p "$OUT"
           cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do [ -f "$f" ] && SRCS="$SRCS $f"; done
-          if [ ! -f io.c ]; then SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"; fi
+          ls -la
+          SRCS=""
+          for f in spd_dump.c common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ' || true)"
+          fi
+          SRCS="$(printf '%s' "$SRCS" | tr -s ' ')"
+          echo "SRCS=[$SRCS]"
+          if [ -z "$SRCS" ]; then echo "::error::Исходники не найдены"; exit 1; fi
           gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" -o spd_dump.exe $SRCS \
             "$PREFIX/lib/libusb-1.0.a" \
             -lsetupapi -lole32 -ladvapi32 -lcfgmgr32 -luuid -static -static-libgcc
           file spd_dump.exe
-          cp spd_dump.exe "$GITHUB_WORKSPACE/dist/spd_dump.exe"
+          cp spd_dump.exe "$OUT/spd_dump.exe"
+          ls -la "$OUT"
 
       - name: Install PyInstaller and Pillow
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pyinstaller pillow
+          python -m pip install "pyinstaller==$env:PYINSTALLER_VERSION" "pillow==$env:PILLOW_VERSION"
+          python -m PyInstaller --version
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2713,14 +2908,16 @@ jobs:
                        (1024, "icon_512x512@2x.png")]
               for size, name in pairs:
                   base.resize((size, size), Image.LANCZOS).save(os.path.join("icon.iconset", name))
-              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=False)
+              subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
           python make_icon.py
+          ls -la icon.png icon.ico
 
       - name: Inject target label
         shell: bash
         run: |
+          set -euo pipefail
           python - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
@@ -2729,6 +2926,7 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
+          python -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone EXE with PyInstaller
         shell: pwsh
@@ -2737,44 +2935,61 @@ jobs:
             --icon icon.ico --name SPD_Cyber_Studio `
             --distpath dist --workpath build_tmp --specpath build_tmp `
             src/spd_cyber_studio.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist
+          if (-not (Test-Path dist/SPD_Cyber_Studio.exe)) { throw "EXE not produced" }
 
       - name: Package and zip
         shell: pwsh
         run: |
-          $name = "SPD_Studio_$env:TARGET_LABEL`_$env:APP_VERSION"
+          $name = "SPD_Studio_" + $env:TARGET_LABEL + "_" + $env:APP_VERSION
           New-Item -ItemType Directory -Force -Path package | Out-Null
           Copy-Item dist/spd_dump.exe package/spd_dump.exe -Force
           Copy-Item dist/SPD_Cyber_Studio.exe package/SPD_Cyber_Studio.exe -Force
           Copy-Item src/spd_cyber_studio.py package/spd_cyber_studio.py -Force
           Copy-Item icon.png package/icon.png -Force
           Copy-Item icon.ico package/icon.ico -Force
-          @"
-          SPD CYBER STUDIO - Windows x64
-          SPD_Cyber_Studio.exe - автономный GUI, Python не нужен
-          spd_dump.exe         - консольный флешер (статическая сборка MinGW)
-          Для BROM-режима установите драйвер Spreadtrum/Unisoc.
-          Кнопки сканирования устройств и вызова devmgmt.msc находятся в шапке программы.
-          "@ | Set-Content -Path package/README.txt -Encoding UTF8
+          $readme = @(
+            "SPD CYBER STUDIO - Windows x64",
+            "SPD_Cyber_Studio.exe - avtonomnyy GUI, Python ne nuzhen",
+            "spd_dump.exe         - konsolnyy flesher (staticheskaya sborka MinGW)",
+            "Dlya BROM-rezhima ustanovite drayver Spreadtrum/Unisoc.",
+            "Knopki skanirovaniya ustroystv i vyzova devmgmt.msc nahodyatsya v shapke programmy."
+          )
+          $readme | Set-Content -Path package/README.txt -Encoding UTF8
           if (Test-Path $name) { Remove-Item -Recurse -Force $name }
           Rename-Item package $name
           Compress-Archive -Path $name -DestinationPath "$name.zip" -Force
           Get-ChildItem "$name.zip"
 
-      - name: Upload release artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
           path: SPD_Studio_Windows-x64_*.zip
           retention-days: 14
 
+      - name: Dump logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows-x64
+          path: build_tmp/**/*
+          if-no-files-found: ignore
+          retention-days: 7
+
   release:
-    name: Publish GitHub Release
-    needs: [version_job, build_macos_intel, build_macos_arm64, build_linux_x64, build_windows_x64]
+    name: "06 · Publish GitHub Release"
+    needs: [version_job, prepare, build_macos_intel, build_macos_arm64, build_linux_x64, build_windows_x64]
     if: >-
-      always() &&
+      always() && !cancelled() &&
       needs.version_job.result == 'success' &&
+      needs.prepare.result == 'success' &&
       needs.version_job.outputs.publish == 'true' &&
+      needs.build_macos_intel.result != 'failure' &&
+      needs.build_macos_arm64.result != 'failure' &&
+      needs.build_linux_x64.result != 'failure' &&
+      needs.build_windows_x64.result != 'failure' &&
       (needs.build_macos_intel.result == 'success' ||
        needs.build_macos_arm64.result == 'success' ||
        needs.build_linux_x64.result == 'success' ||
@@ -2789,10 +3004,14 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Verify archives and build release notes
+      - name: Verify archives, checksums and release notes
         shell: bash
         env:
           APP_VERSION: ${{ needs.version_job.outputs.version }}
+          R_INTEL: ${{ needs.build_macos_intel.result }}
+          R_ARM: ${{ needs.build_macos_arm64.result }}
+          R_LINUX: ${{ needs.build_linux_x64.result }}
+          R_WIN: ${{ needs.build_windows_x64.result }}
         run: |
           set -euo pipefail
           ls -la dist
@@ -2801,15 +3020,31 @@ jobs:
             echo "::error::Не найдено ни одного архива для релиза"
             exit 1
           fi
+          EXPECT=0
+          for r in "$R_INTEL" "$R_ARM" "$R_LINUX" "$R_WIN"; do
+            if [ "$r" = "success" ]; then EXPECT=$((EXPECT+1)); fi
+          done
+          if [ "$COUNT" -lt "$EXPECT" ]; then
+            echo "::error::Ожидалось архивов: $EXPECT, получено: $COUNT"
+            exit 1
+          fi
+          ( cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt )
           {
             echo "## SPD CYBER STUDIO ${APP_VERSION}"
             echo ""
             echo "Автономный киберпанк-интерфейс + консольный \`spd_dump\`. Python устанавливать не нужно."
             echo ""
+            echo "### Платформы"
+            echo "| Платформа | Статус сборки |"
+            echo "|---|---|"
+            echo "| macOS Intel (x86_64) | ${R_INTEL} |"
+            echo "| macOS Apple Silicon (arm64) | ${R_ARM} |"
+            echo "| Linux x86_64 | ${R_LINUX} |"
+            echo "| Windows x64 | ${R_WIN} |"
+            echo ""
             echo "### Артефакты"
-            for f in dist/*.zip; do
-              echo "- \`$(basename "$f")\`"
-            done
+            for f in dist/*.zip; do echo "- \`$(basename "$f")\`"; done
+            echo "- \`SHA256SUMS.txt\`"
             echo ""
             echo "### Возможности"
             echo "- Полный арсенал spd_dump: \`--wait\`, \`--kick\`, \`--kickto 2\`, FDL1-only, \`pac_file\`"
@@ -2824,6 +3059,12 @@ jobs:
             echo "Сборка: \`${GITHUB_SHA}\`"
           } > RELEASE_BODY.md
           cat RELEASE_BODY.md
+          {
+            echo "### Release ${APP_VERSION}"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -2832,7 +3073,9 @@ jobs:
           name: SPD Cyber Studio ${{ needs.version_job.outputs.version }}
           body_path: RELEASE_BODY.md
           target_commitish: ${{ github.sha }}
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
