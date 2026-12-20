@@ -1,10 +1,4 @@
-# .github/workflows/build-spd-studio.yml
-# ============================================================================
-#  SPD Studio • portable spd_dump (Spreadtrum / Unisoc) + neon tkinter GUI
-#  Ручной запуск: Actions → "Build SPD Studio" → Run workflow
-#  Основной артефакт: spd-studio-macos-x86_64 (Intel macOS 10.15+)
-#  Опционально: Apple Silicon / Linux / Windows (флаги при запуске)
-# ============================================================================
+
 name: Build SPD Studio
 
 on:
