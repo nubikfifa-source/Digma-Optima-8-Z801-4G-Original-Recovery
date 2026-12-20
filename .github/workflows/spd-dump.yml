@@ -1,20 +1,7 @@
-name: Build SPD Studio
+name: Build SPD Cyber Studio
 
 on:
   workflow_dispatch:
-    inputs:
-      apple_silicon:
-        description: "Дополнительно собрать под Apple Silicon (arm64, macOS 11+)"
-        type: boolean
-        default: false
-      linux:
-        description: "Дополнительно собрать под Linux x86_64"
-        type: boolean
-        default: false
-      windows:
-        description: "Дополнительно собрать под Windows x86_64 (MinGW)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -23,144 +10,315 @@ env:
   LIBUSB_VERSION: "1.0.27"
 
 jobs:
-  gui:
-    name: Generate SPD Studio GUI
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  build:
+    name: macOS x86_64 portable spd_dump + Cyber HUD
+    runs-on: macos-latest
+    timeout-minutes: 40
     steps:
-      - name: Generate spd_studio.py
+      - name: Fetch libusb and spreadtrum_flash
         shell: bash
         run: |
-          mkdir -p gui
-          cat > gui/spd_studio.py << 'EOF'
+          set -euo pipefail
+          mkdir -p work dist package
+          curl -fL --retry 3 -o libusb.tar.bz2 \
+            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
+          tar xf libusb.tar.bz2
+          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
+          ls -la work/spreadtrum_flash
+
+      - name: Build static libusb x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd "libusb-${LIBUSB_VERSION}"
+          BUILD_TRIPLE="x86_64-apple-darwin"
+          if [ "$(uname -m)" = "arm64" ]; then BUILD_TRIPLE="aarch64-apple-darwin"; fi
+          export MACOSX_DEPLOYMENT_TARGET=10.15
+          ./configure \
+            --prefix="$PREFIX" \
+            --build="$BUILD_TRIPLE" \
+            --host=x86_64-apple-darwin \
+            --enable-static --disable-shared \
+            CC=clang \
+            CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2" \
+            LDFLAGS="-arch x86_64 -mmacosx-version-min=10.15"
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          test -f "$PREFIX/lib/libusb-1.0.a"
+          lipo -info "$PREFIX/lib/libusb-1.0.a" || true
+
+      - name: Patch sources for macOS kernel driver seize
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - << 'EOF'
+          import re, pathlib
+          root = pathlib.Path("work/spreadtrum_flash")
+          claim = re.compile(
+              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
+          total = 0
+          for p in sorted(root.glob("*.c")):
+              s = p.read_text()
+              orig = s
+              s = s.replace("#ifndef __APPLE__", "#if 1")
+              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
+              def repl(m):
+                  ind, line, handle, itf = m.groups()
+                  return (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
+                          + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n"
+                          + line)
+              s, n = claim.subn(repl, s)
+              total += n
+              if s != orig:
+                  p.write_text(s)
+                  print("patched:", p.name, "claims:", n)
+          print("OK: __APPLE__ guards removed, detach injected before", total, "claim calls")
+          EOF
+
+      - name: Compile spd_dump x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/work/prefix"
+          cd work/spreadtrum_flash
+          SRCS="spd_dump.c"
+          for f in common.c io.c; do
+            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
+          done
+          if [ ! -f io.c ]; then
+            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
+          fi
+          echo "SOURCES: $SRCS"
+          clang -arch x86_64 -mmacosx-version-min=10.15 -O2 -Wall \
+            -I"$PREFIX/include/libusb-1.0" \
+            -o spd_dump $SRCS \
+            "$PREFIX/lib/libusb-1.0.a" \
+            -framework IOKit -framework CoreFoundation -framework Security -lobjc
+          file spd_dump
+          file spd_dump | grep -q "x86_64"
+          otool -L spd_dump
+          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
+            echo "::error::External dylib dependency detected"
+            exit 1
+          fi
+          codesign --force --sign - spd_dump
+          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
+
+      - name: Generate spd_cyber_studio.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/spd_cyber_studio.py << 'EOF'
           #!/usr/bin/env python3
+          import hashlib
           import json
           import os
           import queue
           import re
+          import shlex
+          import shutil
+          import struct
           import subprocess
           import sys
           import tempfile
           import threading
+          import time
           import tkinter as tk
           from tkinter import filedialog, messagebox, ttk
 
           IS_MAC = sys.platform == "darwin"
           IS_WIN = sys.platform.startswith("win")
 
-          BG = "#0F111A"; CARD = "#1A1D2E"; CARD2 = "#151827"; WELL = "#0B0E17"
-          BORDER = "#262B45"; CYAN = "#00E5FF"; VIOLET = "#7C4DFF"
-          GREEN = "#3DFFA2"; RED = "#FF3D71"; AMBER = "#FFC24D"
-          TXT = "#E8ECFF"; TXT2 = "#9AA3C7"; DIM = "#5A6285"
+          BG = "#07090F"; CARD = "#0E1320"; CARD2 = "#0A0E18"; WELL = "#05070C"
+          CYAN = "#00F0FF"; PINK = "#FF0055"; VIOLET = "#7000FF"; GREEN = "#00FF9C"
+          AMBER = "#FFB300"; TXT = "#D8E6F2"; TXT2 = "#7E93AB"; DIM = "#46566C"; LINE = "#16203A"
 
           FONT = "Helvetica Neue" if IS_MAC else ("Segoe UI" if IS_WIN else "DejaVu Sans")
           MONO = "Menlo" if IS_MAC else ("Consolas" if IS_WIN else "DejaVu Sans Mono")
-          CFG_PATH = os.path.join(os.path.expanduser("~"), ".spd_studio.json")
-          PARTS = ["recovery", "boot", "vbmeta", "system", "userdata"]
-          KEXT_RE = "usbserial|ch34|cp210|ftdi|cdc|silabs|wch|pl2303"
+          CFG_PATH = os.path.join(os.path.expanduser("~"), ".spd_cyber_studio.json")
+          KEXT_RE = re.compile(r"usbserial|ch34|cp210|ftdi|cdc|silabs|wch|pl2303", re.I)
+          DEFAULT_PARTS = ("splloader sml trustos uboot boot recovery vbmeta vbmeta_system "
+                           "vbmeta_vendor system vendor product userdata cache misc persist modem")
+          BAUDS = ["921600", "115200", "460800", "1000000", "1500000", "3000000"]
+          MODES = [("standard", "СТАНДАРТ"), ("kick", "KICK / KICKTO 2"),
+                   ("fdl1", "ТОЛЬКО FDL1"), ("pac", "PAC ПРОШИВКА")]
 
 
-          def rr_points(x1, y1, x2, y2, r):
-              return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r,
-                      x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
-                      x1, y1 + r, x1, y1]
+          def rr(x1, y1, x2, y2, r):
+              return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+                      x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+          def osa_admin(shell_cmd, timeout=86400):
+              inner = '"' + shell_cmd.replace("\\", "\\\\").replace('"', '\\"') + '"'
+              script = ("with timeout of %d seconds\ndo shell script %s with administrator privileges\nend timeout"
+                        % (timeout, inner))
+              return subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+
+
+          def scan_kexts():
+              if not IS_MAC:
+                  return []
+              try:
+                  r = subprocess.run(["kextstat"], capture_output=True, text=True, timeout=30)
+              except Exception:
+                  return []
+              found = []
+              for line in r.stdout.splitlines():
+                  if "Index" in line and "Name" in line:
+                      continue
+                  for tok in line.split():
+                      if tok.startswith("("):
+                          continue
+                      if "." in tok and re.match(r"^[A-Za-z][A-Za-z0-9_.]+$", tok) and KEXT_RE.search(tok):
+                          if tok not in found:
+                              found.append(tok)
+                          break
+              return found
 
 
           class NeonButton(tk.Canvas):
-              def __init__(self, master, text, command=None, width=190, height=40,
-                           fill="#232946", hover="#2B3358", fg=TXT,
-                           outline=BORDER, glow=None, radius=13, fsize=11, bold=True):
-                  super().__init__(master, width=width, height=height,
-                                   bg=master.cget("bg"), highlightthickness=0,
-                                   bd=0, cursor="hand2")
+              def __init__(self, master, text, command=None, width=200, height=40,
+                           fill="#101A2E", hover="#16243D", fg=TXT, outline=LINE,
+                           glow=CYAN, radius=12, fsize=11, bold=True):
+                  super().__init__(master, width=width, height=height, bg=master.cget("bg"),
+                                   highlightthickness=0, bd=0, cursor="hand2")
                   self.command = command
                   self.text = text
                   self.fill = fill; self.hover = hover; self.fg = fg
-                  self.outline = outline; self.glow = glow or outline
+                  self.outline = outline; self.glow = glow
                   self.radius = radius
                   self.font = (FONT, fsize, "bold" if bold else "normal")
                   self._in = False; self._down = False
-                  self.bind("<Enter>", self._on_enter)
-                  self.bind("<Leave>", self._on_leave)
-                  self.bind("<ButtonPress-1>", self._on_press)
-                  self.bind("<ButtonRelease-1>", self._on_release)
+                  self.bind("<Enter>", self._enter)
+                  self.bind("<Leave>", self._leave)
+                  self.bind("<ButtonPress-1>", self._press)
+                  self.bind("<ButtonRelease-1>", self._release)
+                  self._draw()
+
+              def set_colors(self, fill=None, hover=None, fg=None, outline=None, glow=None):
+                  if fill is not None: self.fill = fill
+                  if hover is not None: self.hover = hover
+                  if fg is not None: self.fg = fg
+                  if outline is not None: self.outline = outline
+                  if glow is not None: self.glow = glow
+                  self._draw()
+
+              def set_text(self, text):
+                  self.text = text
                   self._draw()
 
               def _draw(self):
                   self.delete("all")
                   w = int(self["width"]); h = int(self["height"])
-                  active = self._in or self._down
-                  f = self.hover if active else self.fill
-                  ol = self.glow if active else self.outline
-                  self.create_polygon(rr_points(1, 1, w - 1, h - 1, self.radius),
-                                      smooth=True, splinesteps=24,
-                                      fill=f, outline=ol, width=2 if active else 1)
-                  dy = 1 if self._down else 0
-                  self.create_text(w // 2, h // 2 + dy, text=self.text,
-                                   fill=self.fg, font=self.font)
+                  act = self._in or self._down
+                  f = self.hover if act else self.fill
+                  ol = self.glow if act else self.outline
+                  self.create_polygon(rr(1, 1, w - 1, h - 1, self.radius), smooth=True,
+                                      splinesteps=22, fill=f, outline=ol, width=2 if act else 1)
+                  self.create_text(w // 2, h // 2 + (1 if self._down else 0),
+                                   text=self.text, fill=self.fg, font=self.font)
 
-              def _on_enter(self, _):
+              def _enter(self, _):
                   self._in = True; self._draw()
 
-              def _on_leave(self, _):
+              def _leave(self, _):
                   self._in = False; self._down = False; self._draw()
 
-              def _on_press(self, _):
+              def _press(self, _):
                   self._down = True; self._draw()
 
-              def _on_release(self, e):
+              def _release(self, e):
                   was = self._down
                   self._down = False; self._draw()
                   if was and self.command and 0 <= e.x <= int(self["width"]) and 0 <= e.y <= int(self["height"]):
                       self.command()
 
 
-          class StatusDot(tk.Canvas):
-              COLORS = {"idle": DIM, "connecting": CYAN, "connected": GREEN, "error": RED}
+          class PulseDot(tk.Canvas):
+              COLORS = {"idle": DIM, "connecting": CYAN, "connected": GREEN, "error": PINK}
 
               def __init__(self, master):
-                  super().__init__(master, width=22, height=22,
-                                   bg=master.cget("bg"), highlightthickness=0, bd=0)
-                  self.state = "idle"; self._job = None; self._phase = False
-                  self._redraw()
+                  super().__init__(master, width=24, height=24, bg=master.cget("bg"),
+                                   highlightthickness=0, bd=0)
+                  self.state = "idle"; self._job = None; self._ph = False
+                  self._draw()
 
               def set(self, state):
                   self.state = state
                   if self._job:
                       self.after_cancel(self._job); self._job = None
-                  self._phase = False
-                  self._redraw()
-                  if state == "connecting":
+                  self._ph = False
+                  self._draw()
+                  if state in ("connecting", "connected"):
                       self._tick()
 
               def _tick(self):
-                  self._phase = not self._phase
-                  self._redraw()
-                  self._job = self.after(450, self._tick)
+                  self._ph = not self._ph
+                  self._draw()
+                  self._job = self.after(420 if self.state == "connecting" else 900, self._tick)
 
-              def _redraw(self):
+              def _draw(self):
                   self.delete("all")
                   c = self.COLORS.get(self.state, DIM)
-                  ring = WELL if (self.state == "connecting" and self._phase) else c
-                  self.create_oval(2, 2, 20, 20, outline=ring, width=2)
-                  self.create_oval(6, 6, 16, 16, fill=c, outline="")
+                  ring = BG if self._ph else c
+                  self.create_oval(2, 2, 22, 22, outline=ring, width=2)
+                  self.create_oval(7, 7, 17, 17, fill=c, outline="")
+
+
+          class DriverPill(tk.Canvas):
+              def __init__(self, master):
+                  super().__init__(master, width=280, height=30, bg=master.cget("bg"),
+                                   highlightthickness=0, bd=0)
+                  self.state = "unknown"; self.count = 0; self._job = None; self._ph = False
+                  self._draw()
+
+              def set(self, state, count=0):
+                  self.state = state; self.count = count
+                  if self._job:
+                      self.after_cancel(self._job); self._job = None
+                  self._ph = False
+                  self._draw()
+                  if state == "conflict":
+                      self._tick()
+
+              def _tick(self):
+                  self._ph = not self._ph
+                  self._draw()
+                  self._job = self.after(600, self._tick)
+
+              def _draw(self):
+                  self.delete("all")
+                  if self.state == "clean":
+                      c = GREEN; t = "ДРАЙВЕРЫ: ЧИСТО"
+                  elif self.state == "conflict":
+                      c = PINK; t = "НАЙДЕНЫ КОНФЛИКТЫ: %d" % self.count
+                  elif self.state == "na":
+                      c = DIM; t = "ДРАЙВЕРЫ: N/A (не macOS)"
+                  else:
+                      c = AMBER; t = "ДРАЙВЕРЫ: ПРОВЕРКА…"
+                  fill = "#1A0A14" if (self.state == "conflict" and self._ph) else CARD
+                  self.create_polygon(rr(1, 1, 279, 29, 12), smooth=True, splinesteps=20,
+                                      fill=fill, outline=c, width=1)
+                  self.create_oval(12, 11, 21, 20, fill=c, outline="")
+                  self.create_text(30, 15, anchor="w", text=t, fill=c, font=(MONO, 10, "bold"))
 
 
           class FileCard(tk.Frame):
-              def __init__(self, master, title, hint, var, kinds):
-                  super().__init__(master, bg=CARD2, highlightbackground=BORDER,
-                                   highlightthickness=1, padx=12, pady=10)
-                  self.var = var; self.kinds = kinds
+              def __init__(self, master, title, hint, var, kinds, accent=CYAN):
+                  super().__init__(master, bg=CARD2, highlightbackground=accent,
+                                   highlightthickness=1, padx=12, pady=9)
+                  self.var = var; self.kinds = kinds; self.accent = accent
                   top = tk.Frame(self, bg=CARD2); top.pack(fill="x")
-                  tk.Label(top, text=title, bg=CARD2, fg=CYAN,
+                  tk.Label(top, text=title, bg=CARD2, fg=accent,
                            font=(FONT, 10, "bold")).pack(side="left")
                   tk.Label(top, text=hint, bg=CARD2, fg=VIOLET,
                            font=(MONO, 9, "bold")).pack(side="right")
-                  tk.Label(self, textvariable=var, bg=CARD2, fg=TXT2,
-                           font=(MONO, 9), anchor="w", wraplength=380,
-                           justify="left").pack(fill="x", pady=(6, 8))
-                  NeonButton(self, "Обзор…", self.browse, width=120, height=32,
-                             fsize=10, glow=VIOLET).pack(anchor="w")
+                  tk.Label(self, textvariable=var, bg=CARD2, fg=TXT2, font=(MONO, 9),
+                           anchor="w", wraplength=370, justify="left").pack(fill="x", pady=(5, 7))
+                  NeonButton(self, "ВЫБРАТЬ", self.browse, width=118, height=30,
+                             fsize=10, glow=accent).pack(anchor="w")
 
               def browse(self):
                   p = filedialog.askopenfilename(parent=self, filetypes=self.kinds)
@@ -171,33 +329,48 @@ jobs:
           class App:
               def __init__(self, root):
                   self.root = root
-                  self.proc = None
                   self.q = queue.Queue()
+                  self.proc = None
+                  self.root_mode = False
+                  self.exit_flag = True
+                  self.fifo_fd = None
+                  self.pending = []
+                  self.tmpdir = None
                   self.state = "idle"
+                  self.closed = False
                   self.hist = []; self.hi = 0
+                  self._cap = []; self._cap_on = False
                   self.bin_var = tk.StringVar(value="(не выбран)")
                   self.f1_var = tk.StringVar(value="(не выбран)")
                   self.f2_var = tk.StringVar(value="(не выбран)")
                   self.img_var = tk.StringVar(value="(не выбран)")
                   self.part_var = tk.StringVar(value="recovery")
-                  self.auto_prep = tk.BooleanVar(value=True)
-                  root.title("SPD Studio — spd_dump • Unisoc / Spreadtrum")
+                  self.baud_var = tk.StringVar(value="921600")
+                  self.parts_var = tk.StringVar(value=DEFAULT_PARTS)
+                  self.mode_var = tk.StringVar(value="standard")
+                  self.kick_var = tk.BooleanVar(value=False)
+                  self.kickto_var = tk.BooleanVar(value=False)
+                  self.sudo_var = tk.BooleanVar(value=IS_MAC)
+                  self.autounload_var = tk.BooleanVar(value=True)
+                  root.title("SPD CYBER STUDIO — Unisoc / Spreadtrum HUD")
                   root.configure(bg=BG)
-                  root.geometry("1180x820")
-                  root.minsize(1040, 700)
+                  root.geometry("1300x920")
+                  root.minsize(1160, 780)
                   self._styles()
                   self._build()
                   self._load_cfg()
-                  self.log("sys", "SPD Studio готов к работе.")
-                  self.log("dim", "Выберите бинарник spd_dump, FDL1 (0x5500), FDL2 (0x9efffe00) и образ прошивки.")
+                  self._select_mode("standard")
+                  self.log("sys", "SPD CYBER STUDIO // ядро интерфейса запущено")
+                  self.log("dim", "FDL1 = 0x5500 · FDL2 = 0x9efffe00 · режим BROM: выключить, зажать обе громкости, подключить USB")
                   if IS_MAC:
-                      self.log("dim", "macOS: перед запуском — xattr -cr, chmod +x и выгрузка конфликтующих kext (запрос пароля администратора).")
+                      self.log("dim", "macOS: если open(ttyUSB)/claim падает — включите SUDO и выгрузите конфликтующие kext")
                   elif IS_WIN:
-                      self.log("dim", "Windows: для BROM-режима может понадобиться WinUSB-драйвер (например, Zadig).")
+                      self.log("dim", "Windows: для BROM нужен WinUSB-драйвер (Zadig)")
                   else:
-                      self.log("dim", "Linux: убедитесь, что у пользователя есть доступ к USB (udev-правила).")
+                      self.log("dim", "Linux: нужен доступ к USB (udev-правила) или запуск от root")
                   root.protocol("WM_DELETE_WINDOW", self._on_close)
                   root.after(80, self._poll)
+                  threading.Thread(target=self._driver_loop, daemon=True).start()
 
               def _styles(self):
                   st = ttk.Style()
@@ -205,146 +378,204 @@ jobs:
                       st.theme_use("clam")
                   except Exception:
                       pass
-                  st.configure("Dark.TCombobox", fieldbackground=WELL, background=CARD,
-                               foreground=TXT, arrowcolor=CYAN, bordercolor=BORDER,
-                               lightcolor=BORDER, darkcolor=BORDER,
+                  st.configure("Cyber.TCombobox", fieldbackground=WELL, background=CARD,
+                               foreground=TXT, arrowcolor=CYAN, bordercolor=LINE,
+                               lightcolor=LINE, darkcolor=LINE,
                                selectbackground=VIOLET, selectforeground=TXT)
                   self.root.option_add("*TCombobox*Listbox.background", WELL)
                   self.root.option_add("*TCombobox*Listbox.foreground", TXT)
                   self.root.option_add("*TCombobox*Listbox.selectBackground", VIOLET)
                   self.root.option_add("*TCombobox*Listbox.selectForeground", TXT)
 
-              def _card_title(self, parent, text, color):
+              def _title(self, parent, text, color):
                   row = tk.Frame(parent, bg=parent.cget("bg"))
                   row.pack(fill="x")
-                  tk.Frame(row, bg=color, width=4, height=16).pack(side="left", padx=(0, 8))
+                  tk.Frame(row, bg=color, width=3, height=15).pack(side="left", padx=(0, 8))
                   tk.Label(row, text=text, bg=parent.cget("bg"), fg=color,
-                           font=(FONT, 11, "bold")).pack(side="left")
+                           font=(MONO, 10, "bold")).pack(side="left")
                   return row
+
+              def _chk(self, parent, text, var):
+                  return tk.Checkbutton(parent, text=text, variable=var, bg=CARD, fg=TXT2,
+                                        activebackground=CARD, activeforeground=CYAN,
+                                        selectcolor=WELL, font=(FONT, 10), bd=0,
+                                        highlightthickness=0, anchor="w")
 
               def _build(self):
                   head = tk.Frame(self.root, bg=BG)
-                  head.pack(fill="x", padx=18, pady=(16, 6))
-                  tk.Label(head, text="SPD", bg=BG, fg=CYAN,
-                           font=(FONT, 24, "bold")).pack(side="left")
-                  tk.Label(head, text="STUDIO", bg=BG, fg=VIOLET,
-                           font=(FONT, 24, "bold")).pack(side="left", padx=(6, 0))
-                  tk.Label(head, text="  •  Unisoc / Spreadtrum flash suite",
-                           bg=BG, fg=DIM, font=(FONT, 11)).pack(side="left", padx=(10, 0), pady=(8, 0))
+                  head.pack(fill="x", padx=18, pady=(14, 4))
+                  tk.Label(head, text="SPD", bg=BG, fg=CYAN, font=(FONT, 23, "bold")).pack(side="left")
+                  tk.Label(head, text="CYBER", bg=BG, fg=PINK, font=(FONT, 23, "bold")).pack(side="left", padx=(6, 0))
+                  tk.Label(head, text="STUDIO", bg=BG, fg=VIOLET, font=(FONT, 23, "bold")).pack(side="left", padx=(6, 0))
+                  tk.Label(head, text="  //  UNISOC · SPREADTRUM · FLASH HUD", bg=BG, fg=DIM,
+                           font=(MONO, 10)).pack(side="left", padx=(10, 0), pady=(9, 0))
                   right = tk.Frame(head, bg=BG); right.pack(side="right")
-                  self.status_lbl = tk.Label(right, text="Отключено", bg=BG, fg=DIM,
-                                             font=(FONT, 11, "bold"))
-                  self.status_lbl.pack(side="right", padx=(8, 0))
-                  self.dot = StatusDot(right); self.dot.pack(side="right", pady=(4, 0))
+                  self.conn_lbl = tk.Label(right, text="ОФЛАЙН", bg=BG, fg=DIM, font=(MONO, 11, "bold"))
+                  self.conn_lbl.pack(side="right", padx=(8, 0))
+                  self.dot = PulseDot(right); self.dot.pack(side="right", pady=(3, 0))
 
                   div = tk.Canvas(self.root, height=2, bg=BG, highlightthickness=0)
                   div.pack(fill="x", padx=18)
 
                   def _div(e):
                       div.delete("all")
-                      div.create_rectangle(0, 0, e.width // 2, 2, fill=CYAN, width=0)
-                      div.create_rectangle(e.width // 2, 0, e.width, 2, fill=VIOLET, width=0)
+                      a = e.width // 3
+                      div.create_rectangle(0, 0, a, 2, fill=CYAN, width=0)
+                      div.create_rectangle(a, 0, a * 2, 2, fill=PINK, width=0)
+                      div.create_rectangle(a * 2, 0, e.width, 2, fill=VIOLET, width=0)
                   div.bind("<Configure>", _div)
+
+                  drv = tk.Frame(self.root, bg=CARD, highlightbackground=LINE, highlightthickness=1,
+                                 padx=12, pady=9)
+                  drv.pack(fill="x", padx=18, pady=(10, 0))
+                  drow = tk.Frame(drv, bg=CARD); drow.pack(fill="x")
+                  self.pill = DriverPill(drow); self.pill.pack(side="left")
+                  NeonButton(drow, "ПРОВЕРИТЬ ДРАЙВЕРЫ", self.cmd_check_drivers, width=210, height=32,
+                             fsize=10, glow=CYAN).pack(side="left", padx=(12, 6))
+                  NeonButton(drow, "ВЫГРУЗИТЬ KEXT (SUDO)", self.cmd_unload, width=210, height=32,
+                             fsize=10, fill="#2A0A18", hover="#3A0F22", fg=PINK,
+                             outline=PINK, glow="#FF6E9C").pack(side="left", padx=6)
+                  self.drv_names = tk.Label(drv, text="список модулей появится после проверки",
+                                            bg=CARD, fg=TXT2, font=(MONO, 9), anchor="w",
+                                            wraplength=1200, justify="left")
+                  self.drv_names.pack(fill="x", pady=(7, 0))
 
                   body = tk.Frame(self.root, bg=BG)
                   body.pack(fill="x", padx=18, pady=12)
                   body.grid_columnconfigure(0, weight=0)
                   body.grid_columnconfigure(1, weight=1)
 
-                  files = tk.Frame(body, bg=CARD, highlightbackground=BORDER,
-                                   highlightthickness=1, padx=14, pady=12)
+                  files = tk.Frame(body, bg=CARD, highlightbackground=CYAN, highlightthickness=1,
+                                   padx=13, pady=11)
                   files.grid(row=0, column=0, sticky="nsw", padx=(0, 12))
-                  self._card_title(files, "ФАЙЛЫ ПРОШИВКИ", CYAN)
-                  FileCard(files, "Бинарник spd_dump", "portable", self.bin_var,
-                           [("Все файлы", "*")]).pack(fill="x", pady=(8, 8))
-                  FileCard(files, "FDL1 — первый загрузчик", "0x5500", self.f1_var,
-                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")]).pack(fill="x", pady=(0, 8))
-                  FileCard(files, "FDL2 — второй загрузчик", "0x9efffe00", self.f2_var,
-                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")]).pack(fill="x", pady=(0, 8))
-                  FileCard(files, "Образ раздела", ".img / .bin", self.img_var,
-                           [("IMG", "*.img"), ("BIN", "*.bin"), ("Все файлы", "*")]).pack(fill="x")
+                  self._title(files, "ФАЙЛЫ", CYAN)
+                  FileCard(files, "spd_dump", "portable", self.bin_var,
+                           [("Все файлы", "*")], CYAN).pack(fill="x", pady=(8, 7))
+                  FileCard(files, "FDL1", "0x5500", self.f1_var,
+                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")], CYAN).pack(fill="x", pady=(0, 7))
+                  FileCard(files, "FDL2", "0x9efffe00", self.f2_var,
+                           [("BIN", "*.bin"), ("IMG", "*.img"), ("Все файлы", "*")], VIOLET).pack(fill="x", pady=(0, 7))
+                  FileCard(files, "ОБРАЗ / PAC", ".img .bin .pac", self.img_var,
+                           [("IMG", "*.img"), ("BIN", "*.bin"), ("PAC", "*.pac"), ("Все файлы", "*")],
+                           PINK).pack(fill="x")
 
-                  acts = tk.Frame(body, bg=CARD, highlightbackground=BORDER,
-                                  highlightthickness=1, padx=14, pady=12)
-                  acts.grid(row=0, column=1, sticky="nsew")
-                  self._card_title(acts, "БЫСТРЫЕ КОМАНДЫ", VIOLET)
-                  row = tk.Frame(acts, bg=CARD); row.pack(fill="x", pady=(10, 4))
-                  tk.Label(row, text="Раздел:", bg=CARD, fg=TXT2,
-                           font=(FONT, 11)).pack(side="left")
-                  ttk.Combobox(row, textvariable=self.part_var, values=PARTS,
-                               style="Dark.TCombobox", width=18,
-                               font=(MONO, 11)).pack(side="left", padx=(8, 0))
-                  grid = tk.Frame(acts, bg=CARD); grid.pack(fill="x", pady=(8, 4))
+                  ctrl = tk.Frame(body, bg=CARD, highlightbackground=VIOLET, highlightthickness=1,
+                                  padx=13, pady=11)
+                  ctrl.grid(row=0, column=1, sticky="nsew")
+                  self._title(ctrl, "РЕЖИМ ВХОДА", VIOLET)
+                  mrow = tk.Frame(ctrl, bg=CARD); mrow.pack(fill="x", pady=(8, 6))
+                  self.mode_btns = {}
+                  for key, label in MODES:
+                      b = NeonButton(mrow, label, lambda k=key: self._select_mode(k),
+                                     width=176, height=34, fsize=10)
+                      b.pack(side="left", padx=(0, 6))
+                      self.mode_btns[key] = b
+                  orow = tk.Frame(ctrl, bg=CARD); orow.pack(fill="x", pady=(2, 6))
+                  self._chk(orow, "--kick", self.kick_var).pack(side="left")
+                  self._chk(orow, "--kickto 2", self.kickto_var).pack(side="left", padx=(10, 0))
+                  self._chk(orow, "SUDO (osascript)", self.sudo_var).pack(side="left", padx=(10, 0))
+                  self._chk(orow, "авто-выгрузка kext", self.autounload_var).pack(side="left", padx=(10, 0))
+                  prow = tk.Frame(ctrl, bg=CARD); prow.pack(fill="x", pady=(2, 8))
+                  tk.Label(prow, text="РАЗДЕЛ:", bg=CARD, fg=TXT2, font=(MONO, 10)).pack(side="left")
+                  ttk.Combobox(prow, textvariable=self.part_var, style="Cyber.TCombobox",
+                               values=["recovery", "boot", "vbmeta", "vbmeta_system", "vbmeta_vendor",
+                                       "system", "vendor", "product", "userdata", "cache", "misc",
+                                       "persist", "modem", "splloader", "sml", "trustos", "uboot"],
+                               width=17, font=(MONO, 10)).pack(side="left", padx=(6, 14))
+                  tk.Label(prow, text="BAUD:", bg=CARD, fg=TXT2, font=(MONO, 10)).pack(side="left")
+                  ttk.Combobox(prow, textvariable=self.baud_var, style="Cyber.TCombobox",
+                               values=BAUDS, width=10, font=(MONO, 10)).pack(side="left", padx=(6, 8))
+                  NeonButton(prow, "ПРИМЕНИТЬ", self.cmd_baud, width=110, height=30,
+                             fsize=9, glow=CYAN).pack(side="left")
+
+                  g = tk.Frame(ctrl, bg=CARD); g.pack(fill="x")
                   for c in range(2):
-                      grid.grid_columnconfigure(c, weight=1, uniform="btn")
-                  NeonButton(grid, "⚡ Подключить FDL1+FDL2", self.cmd_connect,
-                             width=432, height=46, fill=CYAN, hover="#66F2FF",
-                             fg="#041018", outline=CYAN, glow="#B9FBFF",
-                             fsize=12).grid(row=0, column=0, columnspan=2, pady=(0, 10))
-                  NeonButton(grid, "📜 Список разделов (part_list)", self.cmd_partlist,
-                             width=210, glow=CYAN).grid(row=1, column=0, padx=(0, 6), pady=4)
-                  NeonButton(grid, "⬆ Прошить раздел (w)", self.cmd_write,
-                             width=210, glow=CYAN).grid(row=1, column=1, padx=(6, 0), pady=4)
-                  NeonButton(grid, "⬇ Считать дамп (r)", self.cmd_read,
-                             width=210, glow=CYAN).grid(row=2, column=0, padx=(0, 6), pady=4)
-                  NeonButton(grid, "🧨 Стереть (e)", self.cmd_erase,
-                             width=210, fg=AMBER, glow=AMBER).grid(row=2, column=1, padx=(6, 0), pady=4)
-                  NeonButton(grid, "🔄 Перезагрузка (reset)", self.cmd_reset,
-                             width=210, glow=VIOLET).grid(row=3, column=0, padx=(0, 6), pady=4)
-                  NeonButton(grid, "⛔ Стоп", self.cmd_stop, width=210,
-                             fill="#3A1B2E", hover="#4A2138", fg=RED,
-                             outline=RED, glow="#FF7AA6").grid(row=3, column=1, padx=(6, 0), pady=4)
-                  prep = tk.Frame(acts, bg=CARD); prep.pack(fill="x", pady=(10, 0))
-                  NeonButton(prep, "🛠 Подготовка macOS (kext + карантин)", self.cmd_prep,
-                             width=300, height=38, fill=VIOLET, hover="#9A78FF",
-                             fg="#FFFFFF", outline=VIOLET, glow="#C9B4FF").pack(side="left")
-                  tk.Checkbutton(prep, text="Авто перед подключением", variable=self.auto_prep,
-                                 bg=CARD, fg=TXT2, activebackground=CARD, activeforeground=TXT,
-                                 selectcolor=WELL, font=(FONT, 10), bd=0,
-                                 highlightthickness=0).pack(side="left", padx=12)
+                      g.grid_columnconfigure(c, weight=1, uniform="b")
+                  NeonButton(g, "⚡ ПОДКЛЮЧИТЬ FDL1+FDL2", self.cmd_connect, width=428, height=44,
+                             fill="#062A33", hover="#0A3E4A", fg=CYAN, outline=CYAN,
+                             glow="#9FFAFF", fsize=12).grid(row=0, column=0, columnspan=2, pady=(0, 8))
+                  NeonButton(g, "🛡 ВЫГРУЗИТЬ И ЗАПУСТИТЬ (SUDO)", self.cmd_sudo_connect, width=428,
+                             height=40, fill="#2A0A18", hover="#3A0F22", fg=PINK, outline=PINK,
+                             glow="#FF6E9C", fsize=11).grid(row=1, column=0, columnspan=2, pady=(0, 8))
+                  NeonButton(g, "part_list", self.cmd_partlist, width=208, glow=CYAN).grid(row=2, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "read_spec", self.cmd_readspec, width=208, glow=CYAN).grid(row=2, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "⬇ r — считать раздел", self.cmd_read, width=208, glow=CYAN).grid(row=3, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "⬆ w — прошить раздел", self.cmd_write, width=208, glow=CYAN).grid(row=3, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "⨯ e — стереть раздел", self.cmd_erase, width=208, fg=AMBER,
+                             glow=AMBER).grid(row=4, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "chip_uid", self.cmd_chipuid, width=208, glow=VIOLET).grid(row=4, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "💾 ПОЛНЫЙ БЭКАП", self.cmd_backup, width=208, fill="#0B2A20",
+                             hover="#123C2C", fg=GREEN, outline=GREEN, glow="#8CFFD4").grid(row=5, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "read_all (raw)", self.cmd_readall, width=208, glow=GREEN).grid(row=5, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "PAC — прошить архив", self.cmd_pac, width=208, fg=VIOLET,
+                             glow=VIOLET).grid(row=6, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "VBMETA PATCH flags=3", self.open_vbmeta, width=208, fg=VIOLET,
+                             glow=VIOLET).grid(row=6, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "⟳ reset", self.cmd_reset, width=208, glow=CYAN).grid(row=7, column=0, padx=(0, 6), pady=3)
+                  NeonButton(g, "⏻ poweroff", self.cmd_poweroff, width=208, glow=CYAN).grid(row=7, column=1, padx=(6, 0), pady=3)
+                  NeonButton(g, "■ STOP", self.cmd_stop, width=428, height=40, fill="#2A0A18",
+                             hover="#3A0F22", fg=PINK, outline=PINK, glow="#FF6E9C",
+                             fsize=12).grid(row=8, column=0, columnspan=2, pady=(8, 0))
+                  brow = tk.Frame(ctrl, bg=CARD); brow.pack(fill="x", pady=(9, 0))
+                  tk.Label(brow, text="СПИСОК ДЛЯ БЭКАПА:", bg=CARD, fg=TXT2,
+                           font=(MONO, 9)).pack(side="left")
+                  tk.Entry(brow, textvariable=self.parts_var, bg=WELL, fg=TXT2,
+                           insertbackground=CYAN, relief="flat", font=(MONO, 9),
+                           highlightthickness=1, highlightbackground=LINE,
+                           highlightcolor=CYAN).pack(side="left", fill="x", expand=True,
+                                                   padx=(8, 0), ipady=5)
 
-                  term = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER,
-                                  highlightthickness=1, padx=14, pady=12)
+                  term = tk.Frame(self.root, bg=CARD, highlightbackground=PINK, highlightthickness=1,
+                                  padx=13, pady=11)
                   term.pack(fill="both", expand=True, padx=18, pady=(0, 16))
-                  trow = self._card_title(term, "ИНТЕРАКТИВНЫЙ ТЕРМИНАЛ", CYAN)
-                  tk.Label(trow, text="stdin → spd_dump • живой цветной лог",
-                           bg=CARD, fg=DIM, font=(FONT, 9)).pack(side="left", padx=10)
-                  NeonButton(trow, "Очистить", self.clear_log, width=100, height=28,
+                  trow = self._title(term, "ТЕРМИНАЛ // LIVE", PINK)
+                  tk.Label(trow, text="поток чтения в threading · ручной ввод команд",
+                           bg=CARD, fg=DIM, font=(MONO, 9)).pack(side="left", padx=10)
+                  NeonButton(trow, "ОЧИСТИТЬ", self.clear_log, width=104, height=26,
                              fsize=9, bold=False).pack(side="right")
                   tw = tk.Frame(term, bg=WELL); tw.pack(fill="both", expand=True, pady=(8, 8))
-                  self.txt = tk.Text(tw, bg=WELL, fg=TXT, insertbackground=CYAN,
-                                     relief="flat", font=(MONO, 11), wrap="word",
-                                     state="disabled", padx=10, pady=8,
-                                     spacing1=1, spacing3=1)
-                  sb = tk.Scrollbar(tw, command=self.txt.yview, bg=CARD,
-                                    troughcolor=WELL, activebackground=VIOLET,
-                                    highlightthickness=0, bd=0)
+                  self.txt = tk.Text(tw, bg=WELL, fg=TXT, insertbackground=CYAN, relief="flat",
+                                     font=(MONO, 11), wrap="word", state="disabled",
+                                     padx=10, pady=8, spacing1=1, spacing3=1)
+                  sb = tk.Scrollbar(tw, command=self.txt.yview, bg=CARD, troughcolor=WELL,
+                                    activebackground=VIOLET, highlightthickness=0, bd=0)
                   self.txt.configure(yscrollcommand=sb.set)
                   sb.pack(side="right", fill="y")
                   self.txt.pack(side="left", fill="both", expand=True)
-                  for tag, col in (("cmd", CYAN), ("out", "#C9D4F2"), ("ok", GREEN),
-                                   ("err", RED), ("warn", AMBER), ("sys", VIOLET),
-                                   ("dim", DIM)):
+                  for tag, col in (("cmd", CYAN), ("out", "#C3D6E8"), ("ok", GREEN), ("err", PINK),
+                                   ("warn", AMBER), ("sys", VIOLET), ("dim", DIM)):
                       self.txt.tag_configure(tag, foreground=col)
                   self.txt.tag_configure("cmd", font=(MONO, 11, "bold"))
                   irow = tk.Frame(term, bg=CARD); irow.pack(fill="x")
-                  self.entry = tk.Entry(irow, bg=WELL, fg=TXT, insertbackground=CYAN,
-                                        relief="flat", font=(MONO, 11),
-                                        highlightthickness=1, highlightbackground=BORDER,
-                                        highlightcolor=CYAN)
+                  self.entry = tk.Entry(irow, bg=WELL, fg=TXT, insertbackground=CYAN, relief="flat",
+                                        font=(MONO, 11), highlightthickness=1,
+                                        highlightbackground=LINE, highlightcolor=CYAN)
                   self.entry.pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 10))
                   self.entry.bind("<Return>", self._entry_send)
                   self.entry.bind("<Up>", self._hist_up)
                   self.entry.bind("<Down>", self._hist_down)
-                  NeonButton(irow, "Отправить ➤", self._entry_send, width=140, height=38,
-                             fill="#12303A", hover="#17404E", fg=CYAN,
-                             outline=CYAN, glow="#8FF7FF").pack(side="right")
+                  NeonButton(self.entry.master, "ОТПРАВИТЬ ▸", self._entry_send, width=150, height=38,
+                             fill="#062A33", hover="#0A3E4A", fg=CYAN, outline=CYAN,
+                             glow="#9FFAFF").pack(side="right")
+
+              def _select_mode(self, key):
+                  self.mode_var.set(key)
+                  for k, b in self.mode_btns.items():
+                      if k == key:
+                          b.set_colors(fill="#062A33", hover="#0A3E4A", fg=CYAN, outline=CYAN, glow="#9FFAFF")
+                      else:
+                          b.set_colors(fill="#101A2E", hover="#16243D", fg=TXT2, outline=LINE, glow=CYAN)
+                  if key == "kick":
+                      self.kick_var.set(True); self.kickto_var.set(True)
+                  elif key == "standard":
+                      self.kick_var.set(False); self.kickto_var.set(False)
+                  self.log("sys", "Режим входа: " + dict(MODES)[key])
 
               def log(self, tag, text):
                   self.txt.configure(state="normal")
                   self.txt.insert("end", text + "\n", tag)
-                  if float(self.txt.index("end-1c")) > 5000:
-                      self.txt.delete("1.0", "500.0")
+                  if float(self.txt.index("end-1c")) > 6000:
+                      self.txt.delete("1.0", "800.0")
                   self.txt.configure(state="disabled")
                   self.txt.see("end")
 
@@ -356,25 +587,31 @@ jobs:
               def set_status(self, state, text):
                   self.state = state
                   self.dot.set(state)
-                  col = {"idle": DIM, "connecting": CYAN,
-                         "connected": GREEN, "error": RED}.get(state, DIM)
-                  self.status_lbl.configure(text=text, fg=col)
+                  col = {"idle": DIM, "connecting": CYAN, "connected": GREEN, "error": PINK}.get(state, DIM)
+                  self.conn_lbl.configure(text=text, fg=col)
 
               def _handle_line(self, line):
                   low = line.lower()
                   tag = "out"
-                  if re.search(r"error|fail|timeout|ошибк|не удалось", low):
+                  if re.search(r"error|fail|timeout|ошибк|denied|busy", low):
                       tag = "err"
                   elif re.search(r"\bok\b|success|done|готов|заверш", low):
                       tag = "ok"
                   self.log(tag, line)
+                  if self._cap_on:
+                      m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_\-]{1,31})\s+.*?(0x[0-9a-fA-F]+|\d+)\s*$", line)
+                      if m and m.group(1).lower() not in ("index", "name", "part", "total", "size"):
+                          if m.group(1) not in self._cap:
+                              self._cap.append(m.group(1))
                   if self.state == "connecting":
                       if "fdl1" in low:
-                          self.set_status("connecting", "Загрузка FDL1…")
+                          self.set_status("connecting", "ЗАГРУЗКА FDL1…")
                       elif "fdl2" in low:
-                          self.set_status("connecting", "Загрузка FDL2…")
+                          self.set_status("connecting", "ЗАГРУЗКА FDL2…")
                       if ("exec" in low and re.search(r"ok|done", low)) or "interactive" in low or line.strip() == ">":
-                          self.set_status("connected", "Подключено (FDL2)")
+                          self.set_status("connected", "СЕССИЯ АКТИВНА")
+                  if tag == "err" and re.search(r"open.*failed|permission denied|access|busy|claim", low):
+                      self.log("warn", "Подсказка: включите SUDO-режим и выгрузите конфликтующие kext кнопкой выше.")
 
               def _poll(self):
                   try:
@@ -386,85 +623,198 @@ jobs:
                               self._handle_line(payload)
                           elif kind == "status":
                               self.set_status(payload[0], payload[1])
+                          elif kind == "drivers":
+                              self._apply_drivers(payload[0], payload[1])
+                          elif kind == "parts":
+                              if payload:
+                                  self.parts_var.set(" ".join(payload))
+                                  self.log("ok", "Разделов распознано: %d — список бэкапа обновлён" % len(payload))
                           elif kind == "exit":
+                              self.exit_flag = True
                               if payload == 0:
-                                  self.log("dim", "spd_dump завершил работу (код 0).")
-                                  self.set_status("idle", "Отключено")
+                                  self.log("dim", "spd_dump завершил работу (код 0)")
+                                  self.set_status("idle", "ОФЛАЙН")
                               else:
                                   self.log("err", "spd_dump завершился с кодом %s" % payload)
-                                  self.set_status("error", "Ошибка / отключено")
+                                  self.set_status("error", "ОШИБКА / ОФЛАЙН")
                               self.proc = None
+                              self._cleanup()
                   except queue.Empty:
                       pass
-                  self.root.after(80, self._poll)
+                  if not self.closed:
+                      self.root.after(80, self._poll)
 
-              def _mac_prepare(self, binary):
-                  if binary and os.path.isfile(binary):
-                      self.q.put(("log", ("sys", "macOS: снятие карантина и установка прав…")))
-                      try:
-                          subprocess.run(["xattr", "-cr", binary], capture_output=True, timeout=60)
-                          os.chmod(binary, 0o755)
-                          self.q.put(("log", ("ok", "Карантин снят (xattr -cr), chmod +x выполнен.")))
-                      except Exception as e:
-                          self.q.put(("log", ("warn", "xattr/chmod: %s" % e)))
-                  if not self.auto_prep.get():
-                      self.q.put(("log", ("dim", "Выгрузка kext пропущена (авто-подготовка выключена).")))
+              def _driver_loop(self):
+                  while not self.closed:
+                      if IS_MAC:
+                          self.q.put(("drivers", (scan_kexts(), False)))
+                      else:
+                          self.q.put(("drivers", ([], False)))
+                      for _ in range(200):
+                          if self.closed:
+                              return
+                          time.sleep(0.1)
+
+              def _apply_drivers(self, names, manual):
+                  if not IS_MAC:
+                      self.pill.set("na")
+                      self.drv_names.configure(text="Проверка kext доступна только на macOS", fg=DIM)
+                      if manual:
+                          self.log("dim", "kextstat доступен только на macOS")
                       return
+                  if names:
+                      self.pill.set("conflict", len(names))
+                      self.drv_names.configure(text="Активные модули: " + ", ".join(names), fg=PINK)
+                      if manual:
+                          self.log("err", "НАЙДЕНЫ КОНФЛИКТЫ (%d): %s" % (len(names), ", ".join(names)))
+                          self.log("warn", "Они могут держать USB-интерфейс и вызывать open(ttyUSB) failed")
+                  else:
+                      self.pill.set("clean")
+                      self.drv_names.configure(text="Конфликтующих модулей не обнаружено", fg=GREEN)
+                      if manual:
+                          self.log("ok", "ДРАЙВЕРЫ: ЧИСТО — конфликтующих kext не найдено")
+                          self.log("dim", "DriverKit-расширения kextstat не показывает; при проблемах используйте SUDO")
+
+              def cmd_check_drivers(self):
+                  self.log("sys", "Проверка kextstat…")
+                  threading.Thread(target=lambda: self.q.put(("drivers", (scan_kexts(), True))),
+                                   daemon=True).start()
+
+              def _unload_sync(self):
+                  names = scan_kexts()
+                  self.q.put(("drivers", (names, False)))
+                  if not names:
+                      self.q.put(("log", ("ok", "Выгрузка не требуется — конфликтов нет")))
+                      return
+                  self.q.put(("log", ("warn", "Выгрузка %d модулей, запрос прав администратора…" % len(names))))
                   script = "#!/bin/sh\n"
-                  script += "echo '--- Конфликтующие USB-kext ---'\n"
-                  script += "kextstat | grep -iE '%s' || echo '(не найдены)'\n" % KEXT_RE
-                  script += "kextstat | grep -iE '%s' | awk '{print $6}' | while read -r b; do\n" % KEXT_RE
-                  script += "  [ -n \"$b\" ] || continue\n"
-                  script += "  echo \"kextunload -b $b\"\n"
-                  script += "  kextunload -b \"$b\" 2>&1 || true\n"
-                  script += "done\n"
-                  script += "echo '--- Подготовка завершена ---'\n"
-                  fd, path = tempfile.mkstemp(suffix=".sh", prefix="spd_studio_")
+                  for b in names:
+                      script += "echo 'kextunload -b %s'\n" % b
+                      script += "kextunload -b %s 2>&1 || true\n" % shlex.quote(b)
+                  script += "echo 'done'\n"
+                  fd, path = tempfile.mkstemp(suffix=".sh", prefix="spd_cyber_kext_")
                   with os.fdopen(fd, "w") as f:
                       f.write(script)
-                  self.q.put(("log", ("warn", "Запрос прав администратора через osascript…")))
                   try:
-                      r = subprocess.run(
-                          ["osascript", "-e",
-                           'do shell script "/bin/sh %s" with administrator privileges' % path],
-                          capture_output=True, text=True, timeout=600)
+                      r = osa_admin("/bin/sh " + shlex.quote(path), timeout=600)
                       for ln in (r.stdout or "").splitlines():
                           self.q.put(("log", ("dim", ln)))
                       if r.returncode != 0:
                           self.q.put(("log", ("warn", "osascript: " + (r.stderr or "").strip())))
-                          self.q.put(("log", ("warn", "Часть kext могла не выгрузиться (SIP/занятость). Продолжаем.")))
+                          self.q.put(("log", ("warn", "Часть kext защищена SIP и не выгружается — это ожидаемо")))
                       else:
-                          self.q.put(("log", ("ok", "Подготовка драйверов завершена.")))
-                  except subprocess.TimeoutExpired:
-                      self.q.put(("log", ("warn", "Таймаут ожидания прав администратора.")))
+                          self.q.put(("log", ("ok", "Команда выгрузки выполнена")))
+                  except Exception as e:
+                      self.q.put(("log", ("err", "Ошибка выгрузки: %s" % e)))
                   finally:
                       try:
                           os.unlink(path)
                       except OSError:
                           pass
+                  self.q.put(("drivers", (scan_kexts(), True)))
 
-              def _connect_worker(self, binary, f1, f2):
+              def cmd_unload(self):
+                  if not IS_MAC:
+                      self.log("dim", "Выгрузка kext актуальна только для macOS")
+                      return
+                  threading.Thread(target=self._unload_sync, daemon=True).start()
+
+              def _prepare_binary(self, binary):
+                  if not IS_MAC:
+                      return
                   try:
-                      if IS_MAC:
-                          self._mac_prepare(binary)
-                      args = [binary, "--wait", "60",
-                              "fdl", f1, "0x5500",
-                              "fdl", f2, "0x9efffe00",
-                              "exec", "interact"]
+                      subprocess.run(["xattr", "-cr", binary], capture_output=True, timeout=60)
+                      os.chmod(binary, 0o755)
+                      self.q.put(("log", ("ok", "Карантин снят (xattr -cr), chmod +x выполнен")))
+                  except Exception as e:
+                      self.q.put(("log", ("warn", "xattr/chmod: %s" % e)))
+
+              def build_args(self):
+                  b = self.bin_var.get()
+                  f1 = self.f1_var.get()
+                  f2 = self.f2_var.get()
+                  mode = self.mode_var.get()
+                  args = [b]
+                  if self.kick_var.get():
+                      args.append("--kick")
+                  if self.kickto_var.get():
+                      args += ["--kickto", "2"]
+                  args += ["--wait", "300"]
+                  if mode == "fdl1":
+                      args += ["fdl", f1, "0x5500", "exec", "interact"]
+                  elif mode == "pac":
+                      args += ["fdl", f1, "0x5500", "fdl", f2, "0x9efffe00",
+                               "exec", "pac_file", self.img_var.get(), "interact"]
+                  else:
+                      args += ["fdl", f1, "0x5500", "fdl", f2, "0x9efffe00", "exec", "interact"]
+                  return args
+
+              def _validate(self):
+                  mode = self.mode_var.get()
+                  need = [(self.bin_var.get(), "spd_dump"), (self.f1_var.get(), "FDL1")]
+                  if mode != "fdl1":
+                      need.append((self.f2_var.get(), "FDL2"))
+                  if mode == "pac":
+                      need.append((self.img_var.get(), "PAC-архив"))
+                  for p, name in need:
+                      if not p or not os.path.isfile(p):
+                          self.log("err", "Не выбран файл: " + name)
+                          messagebox.showwarning("SPD CYBER", "Выберите файл: " + name)
+                          return False
+                  return True
+
+              def is_alive(self):
+                  if self.root_mode:
+                      return not self.exit_flag
+                  return bool(self.proc and self.proc.poll() is None)
+
+              def cmd_connect(self):
+                  self._start(False)
+
+              def cmd_sudo_connect(self):
+                  self._start(True)
+
+              def _start(self, force_sudo):
+                  if self.is_alive():
+                      self.log("warn", "Сессия уже активна — нажмите STOP")
+                      return
+                  if not self._validate():
+                      return
+                  args = self.build_args()
+                  sudo = bool(force_sudo or self.sudo_var.get())
+                  self.set_status("connecting", "ПОДГОТОВКА…")
+                  threading.Thread(target=self._launch, args=(args, sudo, force_sudo), daemon=True).start()
+
+              def _launch(self, args, sudo, force_unload):
+                  if IS_MAC:
+                      self._prepare_binary(args[0])
+                      if sudo and (force_unload or self.autounload_var.get()):
+                          self._unload_sync()
+                  if sudo and IS_MAC:
+                      self._launch_root(args)
+                  else:
+                      if sudo and not IS_MAC:
+                          self.q.put(("log", ("warn", "SUDO-режим поддерживается только на macOS — обычный запуск")))
+                      self._launch_pipe(args)
+
+              def _launch_pipe(self, args):
+                  try:
                       self.q.put(("log", ("sys", "Запуск: " + " ".join(args))))
-                      self.q.put(("status", ("connecting", "Ожидание устройства (BROM)…")))
                       flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
                       self.proc = subprocess.Popen(
                           args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, bufsize=1,
-                          cwd=os.path.dirname(os.path.abspath(binary)) or None,
+                          cwd=os.path.dirname(os.path.abspath(args[0])) or None,
                           creationflags=flags)
-                      threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+                      self.root_mode = False
+                      self.exit_flag = False
+                      self.q.put(("status", ("connecting", "ОЖИДАНИЕ УСТРОЙСТВА…")))
+                      threading.Thread(target=self._reader_pipe, args=(self.proc,), daemon=True).start()
                   except Exception as e:
                       self.q.put(("log", ("err", "Ошибка запуска: %s" % e)))
-                      self.q.put(("status", ("error", "Ошибка запуска")))
+                      self.q.put(("status", ("error", "ОШИБКА ЗАПУСКА")))
 
-              def _reader(self, proc):
+              def _reader_pipe(self, proc):
                   try:
                       for line in iter(proc.stdout.readline, ""):
                           self.q.put(("line", line.rstrip("\r\n")))
@@ -476,9 +826,122 @@ jobs:
                       code = -1
                   self.q.put(("exit", code))
 
+              def _launch_root(self, args):
+                  try:
+                      tmp = tempfile.mkdtemp(prefix="spd_cyber_")
+                      self.tmpdir = tmp
+                      fifo = os.path.join(tmp, "in.fifo")
+                      out = os.path.join(tmp, "out.log")
+                      pidf = os.path.join(tmp, "pid")
+                      exitf = os.path.join(tmp, "exit")
+                      runsh = os.path.join(tmp, "run.sh")
+                      os.mkfifo(fifo, 0o600)
+                      open(out, "w").close()
+                      cmd = " ".join(shlex.quote(a) for a in args)
+                      script = "#!/bin/sh\n"
+                      script += "cd %s\n" % shlex.quote(os.path.dirname(os.path.abspath(args[0])) or ".")
+                      script += "exec 3<>%s\n" % shlex.quote(fifo)
+                      script += "%s <&3 >%s 2>&1 &\n" % (cmd, shlex.quote(out))
+                      script += "echo $! > %s\n" % shlex.quote(pidf)
+                      script += "wait $!\n"
+                      script += "echo $? > %s\n" % shlex.quote(exitf)
+                      with open(runsh, "w") as f:
+                          f.write(script)
+                      os.chmod(runsh, 0o755)
+                      self.root_mode = True
+                      self.exit_flag = False
+                      self.fifo_fd = None
+                      self.pending = []
+                      self.q.put(("log", ("sys", "ROOT-запуск через osascript: " + " ".join(args))))
+                      self.q.put(("log", ("warn", "Введите пароль администратора в системном окне")))
+                      self.q.put(("status", ("connecting", "ОЖИДАНИЕ УСТРОЙСТВА (ROOT)…")))
+                      threading.Thread(target=self._root_runner, args=(runsh, exitf), daemon=True).start()
+                      threading.Thread(target=self._tail_log, args=(out,), daemon=True).start()
+                      threading.Thread(target=self._fifo_connect, args=(fifo,), daemon=True).start()
+                  except Exception as e:
+                      self.q.put(("log", ("err", "ROOT-запуск не удался: %s" % e)))
+                      self.q.put(("status", ("error", "ОШИБКА ЗАПУСКА")))
+
+              def _root_runner(self, runsh, exitf):
+                  code = -1
+                  try:
+                      r = osa_admin("/bin/sh " + shlex.quote(runsh), timeout=86400)
+                      err = (r.stderr or "").strip()
+                      if err:
+                          self.q.put(("log", ("warn", "osascript: " + err)))
+                  except Exception as e:
+                      self.q.put(("log", ("err", "osascript: %s" % e)))
+                  try:
+                      with open(exitf) as f:
+                          code = int(f.read().strip())
+                  except Exception:
+                      code = 0
+                  self.exit_flag = True
+                  time.sleep(0.4)
+                  self.q.put(("exit", code))
+
+              def _tail_log(self, path):
+                  buf = ""
+                  try:
+                      f = open(path, "r", encoding="utf-8", errors="replace")
+                  except Exception:
+                      return
+                  while not self.closed:
+                      chunk = f.read()
+                      if chunk:
+                          buf += chunk
+                          while "\n" in buf:
+                              line, buf = buf.split("\n", 1)
+                              self.q.put(("line", line.rstrip("\r")))
+                      elif self.exit_flag:
+                          break
+                      else:
+                          time.sleep(0.12)
+                  try:
+                      chunk = f.read()
+                      if chunk:
+                          buf += chunk
+                      for line in buf.splitlines():
+                          self.q.put(("line", line.rstrip("\r")))
+                      f.close()
+                  except Exception:
+                      pass
+
+              def _fifo_connect(self, fifo):
+                  fd = None
+                  deadline = time.time() + 300
+                  while time.time() < deadline and not self.exit_flag and not self.closed:
+                      try:
+                          fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                          break
+                      except OSError:
+                          time.sleep(0.15)
+                  if fd is None:
+                      self.q.put(("log", ("warn", "Канал команд не открылся (процесс не запущен?)")))
+                      return
+                  self.fifo_fd = fd
+                  self.q.put(("log", ("ok", "Канал команд готов — интерактивный stdin активен")))
+                  for line in self.pending:
+                      try:
+                          os.write(fd, (line + "\n").encode("utf-8"))
+                      except Exception:
+                          pass
+                  self.pending = []
+
               def send_line(self, text):
-                  if not self.proc or self.proc.poll() is not None:
-                      self.log("warn", "Нет активной сессии. Нажмите «Подключить FDL1+FDL2».")
+                  if not self.is_alive():
+                      self.log("warn", "Нет активной сессии — нажмите ПОДКЛЮЧИТЬ")
+                      return
+                  if self.root_mode:
+                      if self.fifo_fd is None:
+                          self.pending.append(text)
+                          self.log("warn", "Команда в очереди (канал ещё открывается): " + text)
+                          return
+                      try:
+                          os.write(self.fifo_fd, (text + "\n").encode("utf-8"))
+                          self.log("cmd", "> " + text)
+                      except Exception as e:
+                          self.log("err", "Ошибка канала: %s" % e)
                       return
                   try:
                       self.proc.stdin.write(text + "\n")
@@ -487,30 +950,20 @@ jobs:
                   except Exception as e:
                       self.log("err", "Ошибка stdin: %s" % e)
 
-              def cmd_connect(self):
-                  if self.proc and self.proc.poll() is None:
-                      self.log("warn", "Сессия уже активна.")
-                      return
-                  b = self.bin_var.get(); f1 = self.f1_var.get(); f2 = self.f2_var.get()
-                  for p, name in ((b, "spd_dump"), (f1, "FDL1"), (f2, "FDL2")):
-                      if not p or not os.path.isfile(p):
-                          self.log("err", "Не выбран файл: " + name)
-                          messagebox.showwarning("SPD Studio", "Выберите файл: " + name)
-                          return
-                  self.set_status("connecting", "Подготовка…")
-                  threading.Thread(target=self._connect_worker, args=(b, f1, f2), daemon=True).start()
-
               def cmd_partlist(self):
+                  self._cap = []
+                  self._cap_on = True
                   self.send_line("part_list")
+                  self.root.after(6000, self._finish_cap)
 
-              def cmd_write(self):
-                  img = self.img_var.get()
-                  if not os.path.isfile(img):
-                      messagebox.showwarning("SPD Studio", "Выберите образ .img/.bin для прошивки.")
+              def _finish_cap(self):
+                  if not self._cap_on:
                       return
-                  part = self.part_var.get().strip()
-                  if part:
-                      self.send_line('w %s "%s"' % (part, img))
+                  self._cap_on = False
+                  self.q.put(("parts", list(self._cap)))
+
+              def cmd_readspec(self):
+                  self.send_line("read_spec")
 
               def cmd_read(self):
                   part = self.part_var.get().strip()
@@ -518,10 +971,19 @@ jobs:
                       return
                   out = filedialog.asksaveasfilename(
                       title="Сохранить дамп раздела", defaultextension=".img",
-                      initialfile=part + "_dump.img",
+                      initialfile=part + ".img",
                       filetypes=[("IMG", "*.img"), ("BIN", "*.bin"), ("Все файлы", "*")])
                   if out:
                       self.send_line('r %s "%s"' % (part, out))
+
+              def cmd_write(self):
+                  img = self.img_var.get()
+                  if not os.path.isfile(img):
+                      messagebox.showwarning("SPD CYBER", "Выберите образ .img/.bin для прошивки")
+                      return
+                  part = self.part_var.get().strip()
+                  if part:
+                      self.send_line('w %s "%s"' % (part, img))
 
               def cmd_erase(self):
                   part = self.part_var.get().strip()
@@ -531,10 +993,205 @@ jobs:
                                          "Раздел «%s» будет стёрт безвозвратно. Продолжить?" % part):
                       self.send_line("e " + part)
 
+              def cmd_readall(self):
+                  self.send_line("read_all")
+
+              def cmd_backup(self):
+                  if not self.is_alive():
+                      self.log("warn", "Сначала подключитесь к устройству")
+                      return
+                  parts = [p for p in re.split(r"[,\s]+", self.parts_var.get().strip()) if p]
+                  if not parts:
+                      self.log("warn", "Список разделов пуст")
+                      return
+                  outdir = filedialog.askdirectory(title="Папка для полного бэкапа")
+                  if not outdir:
+                      return
+                  if not messagebox.askyesno("Полный бэкап",
+                                             "Считать %d разделов в:\n%s" % (len(parts), outdir)):
+                      return
+                  threading.Thread(target=self._backup_worker, args=(parts, outdir), daemon=True).start()
+
+              def _backup_worker(self, parts, outdir):
+                  self.q.put(("log", ("sys", "ПОЛНЫЙ БЭКАП: %d разделов → %s" % (len(parts), outdir))))
+                  for p in parts:
+                      if not self.is_alive():
+                          self.q.put(("log", ("err", "Сессия прервана — бэкап остановлен")))
+                          return
+                      path = os.path.join(outdir, p + ".img")
+                      self.q.put(("cmd", '> r %s "%s"' % (p, path)))
+                      try:
+                          line = 'r %s "%s"\n' % (p, path)
+                          if self.root_mode and self.fifo_fd is not None:
+                              os.write(self.fifo_fd, line.encode("utf-8"))
+                          elif self.proc and self.proc.stdin:
+                              self.proc.stdin.write(line)
+                              self.proc.stdin.flush()
+                      except Exception as e:
+                          self.q.put(("log", ("err", "Ошибка отправки: %s" % e)))
+                          return
+                      time.sleep(0.45)
+                  self.q.put(("log", ("ok", "Очередь бэкапа отправлена — следите за логом")))
+
+              def cmd_chipuid(self):
+                  self.send_line("chip_uid")
+
               def cmd_reset(self):
                   self.send_line("reset")
 
+              def cmd_poweroff(self):
+                  self.send_line("poweroff")
+
+              def cmd_baud(self):
+                  v = self.baud_var.get().strip()
+                  if v.isdigit():
+                      self.send_line("baudrate " + v)
+                  else:
+                      self.log("warn", "Скорость должна быть числом")
+
+              def cmd_pac(self):
+                  pac = self.img_var.get()
+                  if not os.path.isfile(pac):
+                      messagebox.showwarning("SPD CYBER", "Выберите .pac архив")
+                      return
+                  if self.is_alive():
+                      self.send_line('pac_file "%s"' % pac)
+                  else:
+                      self._select_mode("pac")
+                      self._start(False)
+
+              def open_vbmeta(self):
+                  win = tk.Toplevel(self.root)
+                  win.title("VBMETA PATCHER · flags=3")
+                  win.configure(bg=BG)
+                  win.geometry("620x400")
+                  win.transient(self.root)
+                  src = tk.StringVar(value=self.img_var.get() if os.path.isfile(self.img_var.get()) else "")
+                  dst = tk.StringVar(value="")
+                  zero = tk.BooleanVar(value=True)
+                  backup = tk.BooleanVar(value=True)
+                  wrap = tk.Frame(win, bg=CARD, highlightbackground=VIOLET, highlightthickness=1,
+                                  padx=16, pady=14)
+                  wrap.pack(fill="both", expand=True, padx=14, pady=14)
+                  self._title(wrap, "ОФЛАЙН-ПАТЧЕР VBMETA (AVB)", VIOLET)
+                  tk.Label(wrap, text="Ставит flags=3 (отключение verity/verification) в заголовке AVB0.\n"
+                                      "Подпись обнуляется (algorithm=NONE), контрольная сумма считается через openssl.",
+                           bg=CARD, fg=TXT2, font=(FONT, 10), justify="left").pack(fill="x", pady=(8, 12))
+
+                  def pick_src():
+                      p = filedialog.askopenfilename(parent=win, filetypes=[("IMG", "*.img"),
+                                                                            ("BIN", "*.bin"),
+                                                                            ("Все файлы", "*")])
+                      if p:
+                          src.set(p)
+                          if not dst.get():
+                              base, ext = os.path.splitext(p)
+                              dst.set(base + "_flags3" + (ext or ".img"))
+
+                  def pick_dst():
+                      p = filedialog.asksaveasfilename(parent=win, defaultextension=".img",
+                                                       filetypes=[("IMG", "*.img"), ("Все файлы", "*")])
+                      if p:
+                          dst.set(p)
+
+                  r1 = tk.Frame(wrap, bg=CARD); r1.pack(fill="x", pady=4)
+                  tk.Label(r1, text="ИСХОДНЫЙ:", bg=CARD, fg=TXT2, font=(MONO, 9), width=11,
+                           anchor="w").pack(side="left")
+                  tk.Entry(r1, textvariable=src, bg=WELL, fg=TXT, insertbackground=CYAN,
+                           relief="flat", font=(MONO, 9)).pack(side="left", fill="x", expand=True, ipady=5)
+                  NeonButton(r1, "…", pick_src, width=40, height=28, fsize=10).pack(side="left", padx=(6, 0))
+                  r2 = tk.Frame(wrap, bg=CARD); r2.pack(fill="x", pady=4)
+                  tk.Label(r2, text="РЕЗУЛЬТАТ:", bg=CARD, fg=TXT2, font=(MONO, 9), width=11,
+                           anchor="w").pack(side="left")
+                  tk.Entry(r2, textvariable=dst, bg=WELL, fg=TXT, insertbackground=CYAN,
+                           relief="flat", font=(MONO, 9)).pack(side="left", fill="x", expand=True, ipady=5)
+                  NeonButton(r2, "…", pick_dst, width=40, height=28, fsize=10).pack(side="left", padx=(6, 0))
+                  self._chk(wrap, "Обнулить подпись (algorithm=NONE)", zero).pack(fill="x", pady=(10, 0))
+                  self._chk(wrap, "Создать резервную копию .bak при перезаписи", backup).pack(fill="x")
+
+                  def run():
+                      s = src.get().strip(); d = dst.get().strip()
+                      if not os.path.isfile(s):
+                          messagebox.showwarning("VBMETA", "Выберите исходный vbmeta-образ", parent=win)
+                          return
+                      if not d:
+                          base, ext = os.path.splitext(s)
+                          d = base + "_flags3" + (ext or ".img")
+                      win.destroy()
+                      threading.Thread(target=self._vbmeta_worker,
+                                       args=(s, d, zero.get(), backup.get()), daemon=True).start()
+
+                  NeonButton(wrap, "ПАТЧИТЬ flags=3", run, width=240, height=42, fill="#1A0A2E",
+                             hover="#25104A", fg=VIOLET, outline=VIOLET, glow="#B98CFF",
+                             fsize=12).pack(pady=(16, 0))
+
+              def _vbmeta_worker(self, src, dst, zero_auth, backup):
+                  try:
+                      with open(src, "rb") as f:
+                          data = bytearray(f.read())
+                      if len(data) < 256 or bytes(data[:4]) != b"AVB0":
+                          self.q.put(("log", ("err", "Это не vbmeta: сигнатура AVB0 не найдена")))
+                          return
+                      auth_size = struct.unpack_from(">Q", data, 12)[0]
+                      aux_size = struct.unpack_from(">Q", data, 20)[0]
+                      algo = struct.unpack_from(">I", data, 28)[0]
+                      hash_off = struct.unpack_from(">Q", data, 32)[0]
+                      hash_sz = struct.unpack_from(">Q", data, 40)[0]
+                      sig_off = struct.unpack_from(">Q", data, 48)[0]
+                      sig_sz = struct.unpack_from(">Q", data, 56)[0]
+                      rollback = struct.unpack_from(">Q", data, 112)[0]
+                      flags = struct.unpack_from(">I", data, 120)[0]
+                      self.q.put(("log", ("sys", "AVB0: auth=%d aux=%d algo=%d rollback=%d flags=%d"
+                                          % (auth_size, aux_size, algo, rollback, flags))))
+                      struct.pack_into(">I", data, 120, 3)
+                      if zero_auth and algo != 0:
+                          base = 256
+                          for off, sz in ((hash_off, hash_sz), (sig_off, sig_sz)):
+                              if sz and base + off + sz <= len(data):
+                                  data[base + off:base + off + sz] = b"\x00" * sz
+                          struct.pack_into(">I", data, 28, 0)
+                          struct.pack_into(">Q", data, 40, 0)
+                          struct.pack_into(">Q", data, 56, 0)
+                          self.q.put(("log", ("warn", "Подпись обнулена (algorithm=NONE) — верификация отключена")))
+                      if backup and os.path.abspath(src) == os.path.abspath(dst):
+                          shutil.copy2(src, src + ".bak")
+                          self.q.put(("log", ("dim", "Резервная копия: " + src + ".bak")))
+                      with open(dst, "wb") as f:
+                          f.write(data)
+                      self.q.put(("log", ("ok", "flags=3 записан → " + dst)))
+                      digest = None
+                      ossl = shutil.which("openssl")
+                      if ossl:
+                          try:
+                              r = subprocess.run([ossl, "dgst", "-sha256", dst],
+                                                 capture_output=True, text=True, timeout=60)
+                              if r.returncode == 0:
+                                  digest = (r.stdout or "").strip()
+                                  self.q.put(("log", ("dim", "openssl: " + digest)))
+                          except Exception:
+                              digest = None
+                      if not digest:
+                          h = hashlib.sha256(bytes(data)).hexdigest()
+                          self.q.put(("log", ("dim", "sha256: " + h)))
+                      self.q.put(("log", ("warn", "Прошейте результат в раздел vbmeta кнопкой «w — прошить раздел»")))
+                  except Exception as e:
+                      self.q.put(("log", ("err", "Патчер vbmeta: %s" % e)))
+
               def cmd_stop(self):
+                  if self.root_mode and not self.exit_flag:
+                      pid = None
+                      try:
+                          with open(os.path.join(self.tmpdir, "pid")) as f:
+                              pid = f.read().strip()
+                      except Exception:
+                          pid = None
+                      if pid and pid.isdigit():
+                          self.log("warn", "Остановка root-процесса %s (запрос прав)…" % pid)
+                          threading.Thread(target=self._kill_root, args=(pid,), daemon=True).start()
+                      else:
+                          self.exit_flag = True
+                      self.set_status("idle", "ОСТАНОВЛЕНО")
+                      return
                   p = self.proc
                   if p and p.poll() is None:
                       try:
@@ -545,20 +1202,21 @@ jobs:
                               p.kill()
                       except Exception:
                           pass
-                      self.log("warn", "Сессия остановлена пользователем.")
+                      self.log("warn", "Сессия остановлена пользователем")
                   else:
-                      self.log("dim", "Активной сессии нет.")
-                  self.proc = None
-                  self.set_status("idle", "Отключено")
+                      self.log("dim", "Активной сессии нет")
+                  self.set_status("idle", "ОСТАНОВЛЕНО")
 
-              def cmd_prep(self):
-                  if not IS_MAC:
-                      self.log("dim", "Подготовка kext актуальна только для macOS.")
-                      return
-                  b = self.bin_var.get()
-                  threading.Thread(target=self._mac_prepare,
-                                   args=(b if os.path.isfile(b) else None,),
-                                   daemon=True).start()
+              def _kill_root(self, pid):
+                  try:
+                      r = osa_admin("kill -TERM %s 2>/dev/null; sleep 1; kill -KILL %s 2>/dev/null; true"
+                                    % (pid, pid), timeout=120)
+                      if r.returncode != 0:
+                          self.q.put(("log", ("warn", "kill: " + (r.stderr or "").strip())))
+                      else:
+                          self.q.put(("log", ("ok", "Процесс остановлен")))
+                  except Exception as e:
+                      self.q.put(("log", ("err", "kill: %s" % e)))
 
               def _entry_send(self, _=None):
                   text = self.entry.get().strip()
@@ -587,19 +1245,23 @@ jobs:
                   return "break"
 
               def _load_cfg(self):
-                  cand = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                      "spd_dump.exe" if IS_WIN else "spd_dump")
-                  if os.path.isfile(cand):
-                      self.bin_var.set(cand)
+                  here = os.path.dirname(os.path.abspath(__file__))
+                  for name in ("spd_dump", "spd_dump.exe"):
+                      cand = os.path.join(here, name)
+                      if os.path.isfile(cand):
+                          self.bin_var.set(cand)
+                          break
                   try:
                       with open(CFG_PATH, "r", encoding="utf-8") as f:
                           cfg = json.load(f)
                       for key, var in (("bin", self.bin_var), ("fdl1", self.f1_var),
                                        ("fdl2", self.f2_var), ("img", self.img_var),
-                                       ("part", self.part_var)):
+                                       ("part", self.part_var), ("baud", self.baud_var),
+                                       ("parts", self.parts_var)):
                           if cfg.get(key):
                               var.set(cfg[key])
-                      self.auto_prep.set(bool(cfg.get("auto_prep", True)))
+                      self.sudo_var.set(bool(cfg.get("sudo", IS_MAC)))
+                      self.autounload_var.set(bool(cfg.get("autounload", True)))
                   except Exception:
                       pass
 
@@ -608,20 +1270,38 @@ jobs:
                       with open(CFG_PATH, "w", encoding="utf-8") as f:
                           json.dump({"bin": self.bin_var.get(), "fdl1": self.f1_var.get(),
                                      "fdl2": self.f2_var.get(), "img": self.img_var.get(),
-                                     "part": self.part_var.get(),
-                                     "auto_prep": bool(self.auto_prep.get())},
+                                     "part": self.part_var.get(), "baud": self.baud_var.get(),
+                                     "parts": self.parts_var.get(),
+                                     "sudo": bool(self.sudo_var.get()),
+                                     "autounload": bool(self.autounload_var.get())},
                                     f, ensure_ascii=False, indent=2)
                   except Exception:
                       pass
 
-              def _on_close(self):
-                  self._save_cfg()
-                  p = self.proc
-                  if p and p.poll() is None:
+              def _cleanup(self):
+                  if self.fifo_fd is not None:
                       try:
-                          p.terminate()
-                      except Exception:
+                          os.close(self.fifo_fd)
+                      except OSError:
                           pass
+                      self.fifo_fd = None
+                  self.root_mode = False
+                  if self.tmpdir:
+                      shutil.rmtree(self.tmpdir, ignore_errors=True)
+                      self.tmpdir = None
+
+              def _on_close(self):
+                  self.closed = True
+                  self._save_cfg()
+                  try:
+                      if self.root_mode and not self.exit_flag:
+                          self.cmd_stop()
+                      elif self.proc and self.proc.poll() is None:
+                          self.proc.terminate()
+                  except Exception:
+                      pass
+                  self.exit_flag = True
+                  self._cleanup()
                   self.root.destroy()
 
 
@@ -634,506 +1314,51 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          chmod +x gui/spd_studio.py
-          python3 -m py_compile gui/spd_studio.py
-          echo "OK: spd_studio.py сгенерирован и синтаксически валиден"
+          chmod +x dist/spd_cyber_studio.py
+          python3 -m py_compile dist/spd_cyber_studio.py
+          echo "OK: spd_cyber_studio.py generated and syntax-validated"
 
-      - name: Upload GUI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: spd-studio-gui
-          path: gui/
-          retention-days: 30
-
-  macos-x86_64:
-    name: macOS x86_64 (Intel, static)
-    needs: gui
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - name: Download GUI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: spd-studio-gui
-          path: gui
-
-      - name: Fetch libusb and spreadtrum_flash sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p work dist package
-          curl -fL --retry 3 -o libusb.tar.bz2 \
-            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
-          tar xf libusb.tar.bz2
-          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
-
-      - name: Build static libusb (x86_64, min macOS 10.15)
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd "libusb-${LIBUSB_VERSION}"
-          BUILD_TRIPLE="x86_64-apple-darwin"
-          if [ "$(uname -m)" = "arm64" ]; then BUILD_TRIPLE="aarch64-apple-darwin"; fi
-          export MACOSX_DEPLOYMENT_TARGET=10.15
-          ./configure \
-            --prefix="$PREFIX" \
-            --build="$BUILD_TRIPLE" \
-            --host=x86_64-apple-darwin \
-            --enable-static --disable-shared \
-            CC=clang \
-            CFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -O2" \
-            LDFLAGS="-arch x86_64 -mmacosx-version-min=10.15"
-          make -j"$(sysctl -n hw.ncpu)"
-          make install
-          test -f "$PREFIX/lib/libusb-1.0.a"
-          echo "OK: статический libusb собран под x86_64"
-
-      - name: Patch spreadtrum_flash
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'EOF'
-          import re, pathlib
-          root = pathlib.Path("work/spreadtrum_flash")
-          claim = re.compile(
-              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
-          for p in sorted(root.glob("*.c")):
-              s = p.read_text()
-              orig = s
-              s = s.replace("#ifndef __APPLE__", "#if 1")
-              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
-              def repl(m):
-                  ind, line, handle, itf = m.groups()
-                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
-                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
-                  return ins + line
-              s = claim.sub(repl, s)
-              if s != orig:
-                  p.write_text(s)
-                  print("patched:", p.name)
-          print("OK: Apple-guard снят, auto-detach добавлен перед claim_interface")
-          EOF
-
-      - name: Compile spd_dump (clang, static libusb)
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do
-            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
-          done
-          if [ ! -f io.c ]; then
-            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
-          fi
-          echo "Исходники: $SRCS"
-          clang -arch x86_64 -mmacosx-version-min=10.15 -O2 -Wall \
-            -I"$PREFIX/include/libusb-1.0" \
-            -o spd_dump $SRCS \
-            "$PREFIX/lib/libusb-1.0.a" \
-            -framework IOKit -framework CoreFoundation -framework Security -lobjc
-          file spd_dump
-          file spd_dump | grep -q "x86_64"
-          otool -L spd_dump
-          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
-            echo "::error::Найдены внешние dylib-зависимости — сборка не портативная"
-            exit 1
-          fi
-          codesign --force --sign - spd_dump
-          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
-          echo "OK: spd_dump x86_64 собран без внешних dylib"
-
-      - name: Package
+      - name: Package artifact
         shell: bash
         run: |
           set -euo pipefail
           cp dist/spd_dump package/spd_dump
-          cp gui/spd_studio.py package/spd_studio.py
-          cat > package/start_studio.command << 'EOF'
-          #!/bin/sh
-          cd "$(dirname "$0")"
-          xattr -cr spd_dump 2>/dev/null || true
-          chmod +x spd_dump 2>/dev/null || true
-          exec python3 spd_studio.py
-          EOF
-          chmod +x package/start_studio.command
-          cat > package/README.txt << 'EOF'
-          SPD Studio • macOS x86_64 (Intel, macOS 10.15+)
-
-          Состав:
-            spd_dump               — портативный бинарник (статический libusb,
-                                     только системные IOKit/CoreFoundation/Security)
-            spd_studio.py          — неоновый GUI (Python 3 + tkinter, без зависимостей)
-            start_studio.command   — двойной клик для запуска GUI
-
-          Запуск GUI:
-            python3 spd_studio.py
-
-          Перед первым запуском GUI сам:
-            • снимает карантин (xattr -cr) и ставит chmod +x
-            • выгружает конфликтующие USB-kext (usbserial/ch34/cp210/ftdi/cdc)
-              через kextstat/kextunload с запросом прав администратора (osascript)
-          Часть системных kext может не выгрузиться из-за SIP — это нормально,
-          результат честно пишется в терминал GUI.
-
-          Адреса: FDL1 = 0x5500, FDL2 = 0x9efffe00.
-          Устройство нужно перевести в BROM-режим (обычно: выключить, зажать
-          обе кнопки громкости и подключить USB).
-          EOF
-
-      - name: Upload artifact (macOS x86_64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: spd-studio-macos-x86_64
-          path: package/
-          retention-days: 30
-
-  macos-arm64:
-    name: macOS arm64 (Apple Silicon)
-    needs: gui
-    if: ${{ inputs.apple_silicon }}
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - name: Download GUI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: spd-studio-gui
-          path: gui
-
-      - name: Fetch sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p work dist package
-          curl -fL --retry 3 -o libusb.tar.bz2 \
-            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
-          tar xf libusb.tar.bz2
-          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
-
-      - name: Build static libusb (arm64, min macOS 11.0)
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd "libusb-${LIBUSB_VERSION}"
-          BUILD_TRIPLE="x86_64-apple-darwin"
-          if [ "$(uname -m)" = "arm64" ]; then BUILD_TRIPLE="aarch64-apple-darwin"; fi
-          export MACOSX_DEPLOYMENT_TARGET=11.0
-          ./configure \
-            --prefix="$PREFIX" \
-            --build="$BUILD_TRIPLE" \
-            --host=aarch64-apple-darwin \
-            --enable-static --disable-shared \
-            CC=clang \
-            CFLAGS="-arch arm64 -mmacosx-version-min=11.0 -O2" \
-            LDFLAGS="-arch arm64 -mmacosx-version-min=11.0"
-          make -j"$(sysctl -n hw.ncpu)"
-          make install
-          test -f "$PREFIX/lib/libusb-1.0.a"
-
-      - name: Patch spreadtrum_flash
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'EOF'
-          import re, pathlib
-          root = pathlib.Path("work/spreadtrum_flash")
-          claim = re.compile(
-              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
-          for p in sorted(root.glob("*.c")):
-              s = p.read_text()
-              orig = s
-              s = s.replace("#ifndef __APPLE__", "#if 1")
-              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
-              def repl(m):
-                  ind, line, handle, itf = m.groups()
-                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
-                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
-                  return ins + line
-              s = claim.sub(repl, s)
-              if s != orig:
-                  p.write_text(s)
-                  print("patched:", p.name)
-          EOF
-
-      - name: Compile spd_dump (arm64)
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do
-            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
-          done
-          if [ ! -f io.c ]; then
-            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
-          fi
-          clang -arch arm64 -mmacosx-version-min=11.0 -O2 -Wall \
-            -I"$PREFIX/include/libusb-1.0" \
-            -o spd_dump $SRCS \
-            "$PREFIX/lib/libusb-1.0.a" \
-            -framework IOKit -framework CoreFoundation -framework Security -lobjc
-          file spd_dump | grep -q "arm64"
-          otool -L spd_dump
-          if otool -L spd_dump | tail -n +2 | grep -Ev '^[[:space:]]*(/usr/lib/|/System/)'; then
-            echo "::error::Найдены внешние dylib-зависимости"
-            exit 1
-          fi
-          codesign --force --sign - spd_dump
-          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
-
-      - name: Package
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp dist/spd_dump package/spd_dump
-          cp gui/spd_studio.py package/spd_studio.py
-          cat > package/start_studio.command << 'EOF'
-          #!/bin/sh
-          cd "$(dirname "$0")"
-          xattr -cr spd_dump 2>/dev/null || true
-          chmod +x spd_dump 2>/dev/null || true
-          exec python3 spd_studio.py
-          EOF
-          chmod +x package/start_studio.command
-          cat > package/README.txt << 'EOF'
-          SPD Studio • macOS arm64 (Apple Silicon, macOS 11+)
-          Запуск GUI: python3 spd_studio.py (или start_studio.command)
-          FDL1 = 0x5500, FDL2 = 0x9efffe00.
-          GUI сам снимает карантин и выгружает конфликтующие kext (с паролем админа).
-          EOF
-
-      - name: Upload artifact (macOS arm64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: spd-studio-macos-arm64
-          path: package/
-          retention-days: 30
-
-  linux:
-    name: Linux x86_64
-    needs: gui
-    if: ${{ inputs.linux }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Download GUI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: spd-studio-gui
-          path: gui
-
-      - name: Install toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config python3
-
-      - name: Fetch sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p work dist package
-          curl -fL --retry 3 -o libusb.tar.bz2 \
-            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
-          tar xf libusb.tar.bz2
-          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
-
-      - name: Build static libusb
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd "libusb-${LIBUSB_VERSION}"
-          ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-udev \
-            CC=gcc CFLAGS="-O2"
-          make -j"$(nproc)"
-          make install
-          test -f "$PREFIX/lib/libusb-1.0.a"
-
-      - name: Patch spreadtrum_flash
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'EOF'
-          import re, pathlib
-          root = pathlib.Path("work/spreadtrum_flash")
-          claim = re.compile(
-              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
-          for p in sorted(root.glob("*.c")):
-              s = p.read_text()
-              orig = s
-              s = s.replace("#ifndef __APPLE__", "#if 1")
-              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
-              def repl(m):
-                  ind, line, handle, itf = m.groups()
-                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
-                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
-                  return ins + line
-              s = claim.sub(repl, s)
-              if s != orig:
-                  p.write_text(s)
-                  print("patched:", p.name)
-          EOF
-
-      - name: Compile spd_dump
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do
-            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
-          done
-          if [ ! -f io.c ]; then
-            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
-          fi
-          gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" \
-            -o spd_dump $SRCS \
-            "$PREFIX/lib/libusb-1.0.a" \
-            -lpthread -lrt
-          file spd_dump
-          ldd spd_dump || true
-          cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
-
-      - name: Package
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp dist/spd_dump package/spd_dump
-          cp gui/spd_studio.py package/spd_studio.py
+          cp dist/spd_cyber_studio.py package/spd_cyber_studio.py
           chmod +x package/spd_dump
-          cat > package/README.txt << 'EOF'
-          SPD Studio • Linux x86_64
-          Запуск GUI: python3 spd_studio.py (нужен пакет python3-tk)
-          libusb влинкован статически (без libudev), libc — системная.
-          Для доступа к USB без root добавьте udev-правило для устройства.
-          FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          cat > package/start_cyber.command << 'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          xattr -cr spd_dump 2>/dev/null || true
+          chmod +x spd_dump 2>/dev/null || true
+          exec python3 spd_cyber_studio.py
           EOF
+          chmod +x package/start_cyber.command
+          cat > package/README.txt << 'EOF'
+          SPD CYBER STUDIO · macOS x86_64 (Intel, 10.15+)
 
-      - name: Upload artifact (Linux)
+          spd_dump              — портативный бинарник, libusb влинкован статически,
+                                  только системные IOKit / CoreFoundation / Security
+          spd_cyber_studio.py   — киберпанк-HUD на чистом tkinter (без зависимостей)
+          start_cyber.command   — запуск GUI двойным кликом
+
+          Запуск: python3 spd_cyber_studio.py
+
+          Если open(ttyUSB) failed / claim interface busy:
+            1. ПРОВЕРИТЬ ДРАЙВЕРЫ — покажет активные usbserial/ch34/cp210/ftdi/cdc kext
+            2. ВЫГРУЗИТЬ И ЗАПУСТИТЬ (SUDO) — снимет карантин, выгрузит kext и
+               запустит spd_dump от администратора через osascript
+          Часть системных kext защищена SIP и не выгружается — это ожидаемо.
+
+          Режимы: стандарт (--wait 300 fdl FDL1 0x5500 fdl FDL2 0x9efffe00 exec),
+                  --kick / --kickto 2, только FDL1, прямая прошивка .pac (pac_file)
+          Операции: part_list, read_spec, r, w, e, полный бэкап, chip_uid,
+                    reset, poweroff, baudrate, офлайн-патчер vbmeta flags=3
+          EOF
+          ls -la package
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: spd-studio-linux-x86_64
-          path: package/
-          retention-days: 30
-
-  windows:
-    name: Windows x86_64 (MinGW)
-    needs: gui
-    if: ${{ inputs.windows }}
-    runs-on: windows-latest
-    timeout-minutes: 40
-    defaults:
-      run:
-        shell: msys2 {0}
-    steps:
-      - name: Download GUI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: spd-studio-gui
-          path: gui
-
-      - name: Setup MSYS2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-pkg-config
-            make
-            git
-            curl
-            tar
-
-      - name: Fetch sources
-        run: |
-          set -euo pipefail
-          mkdir -p work dist package
-          curl -fL --retry 3 -o libusb.tar.bz2 \
-            "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
-          tar xf libusb.tar.bz2
-          git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
-
-      - name: Build static libusb
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd "libusb-${LIBUSB_VERSION}"
-          ./configure --prefix="$PREFIX" --host=x86_64-w64-mingw32 \
-            --enable-static --disable-shared CC=gcc CFLAGS="-O2"
-          make -j"$(nproc)"
-          make install
-          test -f "$PREFIX/lib/libusb-1.0.a"
-
-      - name: Patch spreadtrum_flash
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - << 'EOF'
-          import re, pathlib
-          root = pathlib.Path("work/spreadtrum_flash")
-          claim = re.compile(
-              r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
-          for p in sorted(root.glob("*.c")):
-              s = p.read_text()
-              orig = s
-              s = s.replace("#ifndef __APPLE__", "#if 1")
-              s = re.sub(r"#if\s+!defined\(\s*__APPLE__\s*\)", "#if 1", s)
-              def repl(m):
-                  ind, line, handle, itf = m.groups()
-                  ins = (ind + "libusb_set_auto_detach_kernel_driver(" + handle + ", 1);\n"
-                         + ind + "libusb_detach_kernel_driver(" + handle + ", " + itf.strip() + ");\n")
-                  return ins + line
-              s = claim.sub(repl, s)
-              if s != orig:
-                  p.write_text(s)
-                  print("patched:", p.name)
-          EOF
-
-      - name: Compile spd_dump.exe
-        run: |
-          set -euo pipefail
-          PREFIX="$PWD/work/prefix"
-          cd work/spreadtrum_flash
-          SRCS="spd_dump.c"
-          for f in common.c io.c; do
-            if [ -f "$f" ]; then SRCS="$SRCS $f"; fi
-          done
-          if [ ! -f io.c ]; then
-            SRCS="$(ls *.c | grep -vi windows | tr '\n' ' ')"
-          fi
-          gcc -O2 -Wall -I"$PREFIX/include/libusb-1.0" \
-            -o spd_dump.exe $SRCS \
-            "$PREFIX/lib/libusb-1.0.a" \
-            -lsetupapi -lole32 -ladvapi32 -lcfgmgr32 -luuid \
-            -static -static-libgcc
-          file spd_dump.exe
-          cp spd_dump.exe "$GITHUB_WORKSPACE/dist/spd_dump.exe"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          cp dist/spd_dump.exe package/spd_dump.exe
-          cp gui/spd_studio.py package/spd_studio.py
-          cat > package/README.txt << 'EOF'
-          SPD Studio • Windows x86_64
-          Запуск GUI: python spd_studio.py (Python 3 с tkinter с python.org)
-          spd_dump.exe статический (MinGW runtime влинкован).
-          Для BROM-режима установите WinUSB-драйвер на устройство (например, Zadig).
-          FDL1 = 0x5500, FDL2 = 0x9efffe00.
-          EOF
-
-      - name: Upload artifact (Windows)
-        uses: actions/upload-artifact@v4
-        with:
-          name: spd-studio-windows-x86_64
+          name: spd-cyber-studio-macos-x86_64
           path: package/
           retention-days: 30
