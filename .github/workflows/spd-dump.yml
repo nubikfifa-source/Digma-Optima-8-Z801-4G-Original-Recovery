@@ -92,9 +92,10 @@ jobs:
             fi
             echo "Latest known tag: '${LATEST}'"
             VERSION="$(python3 /tmp/bump.py "${LATEST}")"
-            for i in $(seq 1 200); do
+            for i in $(seq 1 50); do
               CODE="$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$API/git/ref/tags/${VERSION}")"
-              if [ "${CODE}" = "404" ]; then break; fi
+              if [ "${CODE}" != "200" ]; then break; fi
+              echo "Tag ${VERSION} already exists -> bump"
               VERSION="$(python3 /tmp/bump.py "${VERSION}")"
             done
             echo "Auto-bumped -> ${VERSION}"
@@ -2087,6 +2088,7 @@ jobs:
           arch -"$ARCH" "$PY" -m pip install --upgrade pip
           arch -"$ARCH" "$PY" -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
           arch -"$ARCH" "$PY" -m PyInstaller --version
+          arch -"$ARCH" "$PY" -c "import PIL;print('Pillow', PIL.__version__)"
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2140,6 +2142,10 @@ jobs:
           print("icon generated")
           PY
           arch -"$ARCH" "$pythonLocation/bin/python" make_icon.py
+          test -s icon.png
+          test -s icon.ico
+          test -s icon.icns
+          file icon.icns
           ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
@@ -2160,11 +2166,16 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          ICON="$PWD/icon.icns"
+          SRC="$PWD/src/spd_cyber_studio.py"
+          DIST="$PWD/dist"
+          WORK="$PWD/build_tmp"
+          test -s "$ICON"
           arch -"$ARCH" "$pythonLocation/bin/python" -m PyInstaller --noconfirm --clean --onefile --windowed \
-            --icon icon.icns --name SPD_Cyber_Studio \
+            --icon "$ICON" --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
-            --distpath dist --workpath build_tmp --specpath build_tmp \
-            src/spd_cyber_studio.py
+            --distpath "$DIST" --workpath "$WORK" --specpath "$WORK" \
+            "$SRC"
           ls -la dist
 
       - name: Verify GUI architecture
@@ -2181,6 +2192,9 @@ jobs:
           file "$BIN"
           lipo -info "$BIN" || true
           file "$BIN" | grep -q "${ARCH}"
+          if [ -d "dist/SPD_Cyber_Studio.app" ]; then
+            codesign --force --deep --sign - "dist/SPD_Cyber_Studio.app" || true
+          fi
 
       - name: Package and zip
         shell: bash
@@ -2237,7 +2251,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: logs-macos-intel
-          path: build_tmp/**/*
+          path: |
+            build_tmp/**/*
+            icon.iconset/**/*
           if-no-files-found: ignore
           retention-days: 7
 
@@ -2276,6 +2292,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::ARM64-джоба должна chạy на arm64-раннере (macos-latest)"; exit 1
+          fi
           PY="$pythonLocation/bin/python"
           test -x "$PY"
           file "$PY"
@@ -2367,6 +2386,7 @@ jobs:
           arch -"$ARCH" "$PY" -m pip install --upgrade pip
           arch -"$ARCH" "$PY" -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
           arch -"$ARCH" "$PY" -m PyInstaller --version
+          arch -"$ARCH" "$PY" -c "import PIL;print('Pillow', PIL.__version__)"
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2420,6 +2440,10 @@ jobs:
           print("icon generated")
           PY
           arch -"$ARCH" "$pythonLocation/bin/python" make_icon.py
+          test -s icon.png
+          test -s icon.ico
+          test -s icon.icns
+          file icon.icns
           ls -la icon.png icon.ico icon.icns
 
       - name: Inject target label
@@ -2440,11 +2464,16 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          ICON="$PWD/icon.icns"
+          SRC="$PWD/src/spd_cyber_studio.py"
+          DIST="$PWD/dist"
+          WORK="$PWD/build_tmp"
+          test -s "$ICON"
           arch -"$ARCH" "$pythonLocation/bin/python" -m PyInstaller --noconfirm --clean --onefile --windowed \
-            --icon icon.icns --name SPD_Cyber_Studio \
+            --icon "$ICON" --name SPD_Cyber_Studio \
             --osx-bundle-identifier com.spd.cyberstudio \
-            --distpath dist --workpath build_tmp --specpath build_tmp \
-            src/spd_cyber_studio.py
+            --distpath "$DIST" --workpath "$WORK" --specpath "$WORK" \
+            "$SRC"
           ls -la dist
 
       - name: Verify GUI architecture
@@ -2461,6 +2490,9 @@ jobs:
           file "$BIN"
           lipo -info "$BIN" || true
           file "$BIN" | grep -q "${ARCH}"
+          if [ -d "dist/SPD_Cyber_Studio.app" ]; then
+            codesign --force --deep --sign - "dist/SPD_Cyber_Studio.app" || true
+          fi
 
       - name: Package and zip
         shell: bash
@@ -2515,7 +2547,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: logs-macos-arm64
-          path: build_tmp/**/*
+          path: |
+            build_tmp/**/*
+            icon.iconset/**/*
           if-no-files-found: ignore
           retention-days: 7
 
@@ -2554,7 +2588,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config zip binutils
-          python -c "import tkinter;print('tkinter OK', tkinter.TkVersion)"
+          "$pythonLocation/bin/python" -c "import tkinter;print('tkinter OK', tkinter.TkVersion)"
 
       - name: Fetch sources and build static libusb
         shell: bash
@@ -2577,7 +2611,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          "$pythonLocation/bin/python" - << 'PY'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
@@ -2624,9 +2658,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
-          python -m PyInstaller --version
+          PY="$pythonLocation/bin/python"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+          "$PY" -m PyInstaller --version
+          "$PY" -c "import PIL;print('Pillow', PIL.__version__)"
 
       - name: Generate cyberpunk icon
         shell: bash
@@ -2679,14 +2715,16 @@ jobs:
               subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
           PY
-          python make_icon.py
+          "$pythonLocation/bin/python" make_icon.py
+          test -s icon.png
+          test -s icon.ico
           ls -la icon.png icon.ico
 
       - name: Inject target label
         shell: bash
         run: |
           set -euo pipefail
-          python - << 'PY'
+          "$pythonLocation/bin/python" - << 'PY'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
           s = p.read_text(encoding="utf-8")
@@ -2694,16 +2732,19 @@ jobs:
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
           PY
-          python -m py_compile src/spd_cyber_studio.py
+          "$pythonLocation/bin/python" -m py_compile src/spd_cyber_studio.py
 
       - name: Build standalone binary with PyInstaller
         shell: bash
         run: |
           set -euxo pipefail
-          python -m PyInstaller --noconfirm --clean --onefile \
+          SRC="$PWD/src/spd_cyber_studio.py"
+          DIST="$PWD/dist"
+          WORK="$PWD/build_tmp"
+          "$pythonLocation/bin/python" -m PyInstaller --noconfirm --clean --onefile \
             --name SPD_Cyber_Studio \
-            --distpath dist --workpath build_tmp --specpath build_tmp \
-            src/spd_cyber_studio.py
+            --distpath "$DIST" --workpath "$WORK" --specpath "$WORK" \
+            "$SRC"
           ls -la dist
           test -f dist/SPD_Cyber_Studio
           file dist/SPD_Cyber_Studio
@@ -2814,10 +2855,10 @@ jobs:
           test -f "$PREFIX/lib/libusb-1.0.a"
 
       - name: Patch spreadtrum_flash sources
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          python - << 'PY'
+          $py = Join-Path $env:pythonLocation "python.exe"
+          @'
           import re, pathlib
           root = pathlib.Path("work/spreadtrum_flash")
           claim = re.compile(r"([ \t]*)([^\n]*libusb_claim_interface\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^)\n]+)\)[^\n]*\n)")
@@ -2834,7 +2875,9 @@ jobs:
               if s != orig:
                   p.write_text(s, encoding="utf-8")
                   print("patched:", p.name)
-          PY
+          '@ | Set-Content -Path patch_src.py -Encoding utf8NoBOM
+          & $py patch_src.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compile spd_dump.exe
         shell: msys2 {0}
@@ -2865,15 +2908,19 @@ jobs:
       - name: Install PyInstaller and Pillow
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "pyinstaller==$env:PYINSTALLER_VERSION" "pillow==$env:PILLOW_VERSION"
-          python -m PyInstaller --version
+          $py = Join-Path $env:pythonLocation "python.exe"
+          & $py -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m pip install "pyinstaller==$env:PYINSTALLER_VERSION" "pillow==$env:PILLOW_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m PyInstaller --version
+          & $py -c "import PIL;print('Pillow', PIL.__version__)"
 
       - name: Generate cyberpunk icon
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          cat > make_icon.py << 'PY'
+          $py = Join-Path $env:pythonLocation "python.exe"
+          @'
           import os, subprocess, sys
           from PIL import Image, ImageDraw, ImageFilter
           S = 512
@@ -2919,31 +2966,41 @@ jobs:
                   base.resize((size, size), Image.LANCZOS).save(os.path.join("icon.iconset", name))
               subprocess.run(["iconutil", "-c", "icns", "icon.iconset", "-o", "icon.icns"], check=True)
           print("icon generated")
-          PY
-          python make_icon.py
-          ls -la icon.png icon.ico
+          '@ | Set-Content -Path make_icon.py -Encoding utf8NoBOM
+          & $py make_icon.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path icon.ico)) { throw "icon.ico not generated" }
+          Get-ChildItem icon.png, icon.ico
 
       - name: Inject target label
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          python - << 'PY'
+          $py = Join-Path $env:pythonLocation "python.exe"
+          @'
           import os, re, pathlib
           p = pathlib.Path("src/spd_cyber_studio.py")
           s = p.read_text(encoding="utf-8")
           s = re.sub(r'^TARGET_LABEL = ".*?"', 'TARGET_LABEL = "%s"' % os.environ["TARGET_LABEL"], s, count=1, flags=re.M)
           p.write_text(s, encoding="utf-8")
           print("target:", os.environ["TARGET_LABEL"])
-          PY
-          python -m py_compile src/spd_cyber_studio.py
+          '@ | Set-Content -Path inject_label.py -Encoding utf8NoBOM
+          & $py inject_label.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m py_compile src/spd_cyber_studio.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build standalone EXE with PyInstaller
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed `
-            --icon icon.ico --name SPD_Cyber_Studio `
-            --distpath dist --workpath build_tmp --specpath build_tmp `
-            src/spd_cyber_studio.py
+          $py   = Join-Path $env:pythonLocation "python.exe"
+          $icon = (Resolve-Path "icon.ico").Path
+          $src  = (Resolve-Path "src/spd_cyber_studio.py").Path
+          $dist = Join-Path (Get-Location) "dist"
+          $work = Join-Path (Get-Location) "build_tmp"
+          & $py -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --icon "$icon" --name SPD_Cyber_Studio `
+            --distpath "$dist" --workpath "$work" --specpath "$work" `
+            "$src"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist
           if (-not (Test-Path dist/SPD_Cyber_Studio.exe)) { throw "EXE not produced" }
