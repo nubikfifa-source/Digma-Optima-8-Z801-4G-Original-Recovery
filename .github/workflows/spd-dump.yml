@@ -1,4 +1,4 @@
-name: SPD STUDIO
+name: Build SPD Studio
 
 on:
   workflow_dispatch:
@@ -23,24 +23,17 @@ env:
   LIBUSB_VERSION: "1.0.27"
 
 jobs:
-  # ==========================================================================
-  # 1) Генерация мега-красивого GUI (spd_studio.py) прямо внутри run-шага
-  # ==========================================================================
   gui:
     name: Generate SPD Studio GUI
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Generate spd_studio.py (stdlib tkinter, neon dark theme)
+      - name: Generate spd_studio.py
         shell: bash
         run: |
           mkdir -p gui
           cat > gui/spd_studio.py << 'EOF'
           #!/usr/bin/env python3
-          # -*- coding: utf-8 -*-
-          """SPD Studio — неоновый GUI для spd_dump (Spreadtrum / Unisoc).
-          Только стандартная библиотека Python (tkinter). macOS / Linux / Windows.
-          Фон #0F111A, карточки #1A1D2E, акценты #00E5FF и #7C4DFF."""
           import json
           import os
           import queue
@@ -74,7 +67,6 @@ jobs:
 
 
           class NeonButton(tk.Canvas):
-              """Кастомная скруглённая кнопка на tk.Canvas с неоновым hover-свечением."""
               def __init__(self, master, text, command=None, width=190, height=40,
                            fill="#232946", hover="#2B3358", fg=TXT,
                            outline=BORDER, glow=None, radius=13, fsize=11, bold=True):
@@ -124,7 +116,6 @@ jobs:
 
 
           class StatusDot(tk.Canvas):
-              """Цветной индикатор подключения: серый / циан (пульс) / зелёный / красный."""
               COLORS = {"idle": DIM, "connecting": CYAN, "connected": GREEN, "error": RED}
 
               def __init__(self, master):
@@ -156,7 +147,6 @@ jobs:
 
 
           class FileCard(tk.Frame):
-              """Карточка выбора файла с неоновым заголовком и адресом загрузки."""
               def __init__(self, master, title, hint, var, kinds):
                   super().__init__(master, bg=CARD2, highlightbackground=BORDER,
                                    highlightthickness=1, padx=12, pady=10)
@@ -209,7 +199,6 @@ jobs:
                   root.protocol("WM_DELETE_WINDOW", self._on_close)
                   root.after(80, self._poll)
 
-              # ---------- интерфейс ----------
               def _styles(self):
                   st = ttk.Style()
                   try:
@@ -351,7 +340,6 @@ jobs:
                              fill="#12303A", hover="#17404E", fg=CYAN,
                              outline=CYAN, glow="#8FF7FF").pack(side="right")
 
-              # ---------- лог / статус ----------
               def log(self, tag, text):
                   self.txt.configure(state="normal")
                   self.txt.insert("end", text + "\n", tag)
@@ -410,7 +398,6 @@ jobs:
                       pass
                   self.root.after(80, self._poll)
 
-              # ---------- macOS-подготовка ----------
               def _mac_prepare(self, binary):
                   if binary and os.path.isfile(binary):
                       self.q.put(("log", ("sys", "macOS: снятие карантина и установка прав…")))
@@ -456,7 +443,6 @@ jobs:
                       except OSError:
                           pass
 
-              # ---------- процесс spd_dump ----------
               def _connect_worker(self, binary, f1, f2):
                   try:
                       if IS_MAC:
@@ -501,7 +487,6 @@ jobs:
                   except Exception as e:
                       self.log("err", "Ошибка stdin: %s" % e)
 
-              # ---------- быстрые команды ----------
               def cmd_connect(self):
                   if self.proc and self.proc.poll() is None:
                       self.log("warn", "Сессия уже активна.")
@@ -575,7 +560,6 @@ jobs:
                                    args=(b if os.path.isfile(b) else None,),
                                    daemon=True).start()
 
-              # ---------- терминал ----------
               def _entry_send(self, _=None):
                   text = self.entry.get().strip()
                   if not text:
@@ -602,7 +586,6 @@ jobs:
                       self.entry.delete(0, "end")
                   return "break"
 
-              # ---------- конфиг ----------
               def _load_cfg(self):
                   cand = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                       "spd_dump.exe" if IS_WIN else "spd_dump")
@@ -662,11 +645,6 @@ jobs:
           path: gui/
           retention-days: 30
 
-  # ==========================================================================
-  # 2) ОСНОВНАЯ СБОРКА: Intel macOS x86_64 (статический libusb + spd_dump)
-  #    macos-latest сейчас может быть arm64-раннером — поэтому кросс-компиляция
-  #    через -arch x86_64 + --host=x86_64-apple-darwin (SDK универсальный).
-  # ==========================================================================
   macos-x86_64:
     name: macOS x86_64 (Intel, static)
     needs: gui
@@ -679,7 +657,7 @@ jobs:
           name: spd-studio-gui
           path: gui
 
-      - name: Fetch libusb 1.0.27 + spreadtrum_flash sources
+      - name: Fetch libusb and spreadtrum_flash sources
         shell: bash
         run: |
           set -euo pipefail
@@ -711,7 +689,7 @@ jobs:
           test -f "$PREFIX/lib/libusb-1.0.a"
           echo "OK: статический libusb собран под x86_64"
 
-      - name: Patch spreadtrum_flash (remove __APPLE__ guard + auto-detach kext)
+      - name: Patch spreadtrum_flash
         shell: bash
         run: |
           set -euo pipefail
@@ -734,10 +712,10 @@ jobs:
               if s != orig:
                   p.write_text(s)
                   print("patched:", p.name)
-          print("OK: блокировка __APPLE__ снята, auto-detach добавлен перед claim_interface")
+          print("OK: Apple-guard снят, auto-detach добавлен перед claim_interface")
           EOF
 
-      - name: Compile spd_dump (clang, static libusb, system frameworks only)
+      - name: Compile spd_dump (clang, static libusb)
         shell: bash
         run: |
           set -euo pipefail
@@ -765,9 +743,9 @@ jobs:
           fi
           codesign --force --sign - spd_dump
           cp spd_dump "$GITHUB_WORKSPACE/dist/spd_dump"
-          echo "OK: spd_dump x86_64 собран без внешних .dylib"
+          echo "OK: spd_dump x86_64 собран без внешних dylib"
 
-      - name: Package (spd_dump + spd_studio.py + README + launcher)
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
@@ -783,16 +761,15 @@ jobs:
           chmod +x package/start_studio.command
           cat > package/README.txt << 'EOF'
           SPD Studio • macOS x86_64 (Intel, macOS 10.15+)
-          ================================================
+
           Состав:
-            spd_dump        — портативный бинарник (статический libusb,
-                              только системные фреймворки IOKit/CoreFoundation/Security)
-            spd_studio.py   — неоновый GUI (Python 3 + tkinter, без сторонних библиотек)
-            start_studio.command — двойной клик для запуска GUI
+            spd_dump               — портативный бинарник (статический libusb,
+                                     только системные IOKit/CoreFoundation/Security)
+            spd_studio.py          — неоновый GUI (Python 3 + tkinter, без зависимостей)
+            start_studio.command   — двойной клик для запуска GUI
 
           Запуск GUI:
             python3 spd_studio.py
-          (или двойной клик по start_studio.command)
 
           Перед первым запуском GUI сам:
             • снимает карантин (xattr -cr) и ставит chmod +x
@@ -801,7 +778,7 @@ jobs:
           Часть системных kext может не выгрузиться из-за SIP — это нормально,
           результат честно пишется в терминал GUI.
 
-         Addresses: FDL1 = 0x5500, FDL2 = 0x9efffe00.
+          Адреса: FDL1 = 0x5500, FDL2 = 0x9efffe00.
           Устройство нужно перевести в BROM-режим (обычно: выключить, зажать
           обе кнопки громкости и подключить USB).
           EOF
@@ -813,9 +790,6 @@ jobs:
           path: package/
           retention-days: 30
 
-  # ==========================================================================
-  # 3) ОПЦИЯ: Apple Silicon (arm64, macOS 11+)
-  # ==========================================================================
   macos-arm64:
     name: macOS arm64 (Apple Silicon)
     needs: gui
@@ -940,9 +914,6 @@ jobs:
           path: package/
           retention-days: 30
 
-  # ==========================================================================
-  # 4) ОПЦИЯ: Linux x86_64 (статический libusb, без udev-зависимости)
-  # ==========================================================================
   linux:
     name: Linux x86_64
     needs: gui
@@ -973,7 +944,7 @@ jobs:
           tar xf libusb.tar.bz2
           git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
 
-      - name: Build static libusb (Linux, --disable-udev)
+      - name: Build static libusb
         shell: bash
         run: |
           set -euo pipefail
@@ -1010,7 +981,7 @@ jobs:
                   print("patched:", p.name)
           EOF
 
-      - name: Compile spd_dump (Linux)
+      - name: Compile spd_dump
         shell: bash
         run: |
           set -euo pipefail
@@ -1040,9 +1011,9 @@ jobs:
           chmod +x package/spd_dump
           cat > package/README.txt << 'EOF'
           SPD Studio • Linux x86_64
-          Запуск GUI: python3 spd_studio.py (нужен python3-tk)
-          libusb влинкован статически (без libudev). libc — системная.
-          Для доступа к USB без root добавьте udev-правило для вашего устройства.
+          Запуск GUI: python3 spd_studio.py (нужен пакет python3-tk)
+          libusb влинкован статически (без libudev), libc — системная.
+          Для доступа к USB без root добавьте udev-правило для устройства.
           FDL1 = 0x5500, FDL2 = 0x9efffe00.
           EOF
 
@@ -1053,9 +1024,6 @@ jobs:
           path: package/
           retention-days: 30
 
-  # ==========================================================================
-  # 5) ОПЦИЯ: Windows x86_64 (MSYS2 / MinGW64, статический libusb)
-  # ==========================================================================
   windows:
     name: Windows x86_64 (MinGW)
     needs: gui
@@ -1072,7 +1040,7 @@ jobs:
           name: spd-studio-gui
           path: gui
 
-      - name: Setup MSYS2 (MinGW64)
+      - name: Setup MSYS2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -1094,7 +1062,7 @@ jobs:
           tar xf libusb.tar.bz2
           git clone --depth 1 https://github.com/ilyakurdyukov/spreadtrum_flash.git work/spreadtrum_flash
 
-      - name: Build static libusb (MinGW64)
+      - name: Build static libusb
         run: |
           set -euo pipefail
           PREFIX="$PWD/work/prefix"
@@ -1130,7 +1098,7 @@ jobs:
                   print("patched:", p.name)
           EOF
 
-      - name: Compile spd_dump.exe (static)
+      - name: Compile spd_dump.exe
         run: |
           set -euo pipefail
           PREFIX="$PWD/work/prefix"
@@ -1157,7 +1125,7 @@ jobs:
           cp gui/spd_studio.py package/spd_studio.py
           cat > package/README.txt << 'EOF'
           SPD Studio • Windows x86_64
-          Запуск GUI: python spd_studio.py (Python 3 с tkinter из python.org)
+          Запуск GUI: python spd_studio.py (Python 3 с tkinter с python.org)
           spd_dump.exe статический (MinGW runtime влинкован).
           Для BROM-режима установите WinUSB-драйвер на устройство (например, Zadig).
           FDL1 = 0x5500, FDL2 = 0x9efffe00.
